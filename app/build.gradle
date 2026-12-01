@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace 'com.local.o2test'
+    namespace 'com.local.o2test_client'
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.local.o2test"
+        applicationId "com.local.o2test_client"
         minSdk 26
         targetSdk 34
         versionCode 1
@@ -36,7 +36,7 @@ android {
 
     applicationVariants.all { variant ->
         variant.outputs.all {
-            outputFileName = "O2test.apk"
+            outputFileName = "O2test_client.apk"
         }
     }
 
