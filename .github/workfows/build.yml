@@ -29,5 +29,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: O2test-APK
-          path: app/build/outputs/apk/debug/O2test.apk
+          name: O2test_client-APK
+          path: app/build/outputs/apk/debug/O2test_client.apk
