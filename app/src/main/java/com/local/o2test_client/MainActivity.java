@@ -215,26 +215,28 @@ public class MainActivity extends AppCompatActivity {
             // broadcastActive (boolean), soloMode (boolean), modulationActive (boolean),
             // phase (double/float [0..1)), ratio ("1/1" | "1/2"), periodSec (double/float),
             // modeName (String), blockIndex (int), blockTotal (int), phaseMode (String), dumpRemainingSec (long)
-            boolean soloMode = json.optBoolean("soloMode", false);
-            boolean broadcastActive = !soloMode && json.optBoolean("broadcastActive", true);
-            boolean modulationActive = broadcastActive && json.optBoolean("modulationActive", false);
+            final boolean soloMode = json.optBoolean("soloMode", false);
+            final boolean broadcastActive = !soloMode && json.optBoolean("broadcastActive", true);
+            final boolean modulationActive = broadcastActive && json.optBoolean("modulationActive", false);
 
             float rawPhase = (float) json.optDouble("phase", telemetryState.phase);
-            float normalizedPhase = rawPhase % 1.0f;
-            if (normalizedPhase < 0f) {
-                normalizedPhase += 1.0f;
+            float wrappedPhase = rawPhase % 1.0f;
+            if (wrappedPhase < 0f) {
+                wrappedPhase += 1.0f;
             }
+            final float normalizedPhase = wrappedPhase;
 
-            String ratio = normalizeRatio(json.optString("ratio", telemetryState.breathRatio));
-            float periodSec = (float) json.optDouble("periodSec", telemetryState.periodSec);
-            String modeName = json.optString("modeName", telemetryState.modeName);
-            int blockIndex = json.optInt("blockIndex", telemetryState.blockIndex);
-            int blockTotal = json.optInt("blockTotal", telemetryState.blockTotal);
-            String phaseMode = json.optString("phaseMode", telemetryState.phaseMode);
-            long dumpRemainingSec = json.optLong("dumpRemainingSec", telemetryState.dumpRemainingSec);
-            JSONObject extraObj = json.optJSONObject("extra");
+            final String ratio = normalizeRatio(json.optString("ratio", telemetryState.breathRatio));
+            final float periodSec = (float) json.optDouble("periodSec", telemetryState.periodSec);
+            final String modeName = json.optString("modeName", telemetryState.modeName);
+            final int blockIndex = json.optInt("blockIndex", telemetryState.blockIndex);
+            final int blockTotal = json.optInt("blockTotal", telemetryState.blockTotal);
+            final String phaseMode = json.optString("phaseMode", telemetryState.phaseMode);
+            final long dumpRemainingSec = json.optLong("dumpRemainingSec", telemetryState.dumpRemainingSec);
+            final JSONObject extraObj = json.optJSONObject("extra");
+            final String extraTelemetryJson = extraObj != null ? extraObj.toString() : telemetryState.extraTelemetryJson;
 
-            long now = SystemClock.elapsedRealtime();
+            final long now = SystemClock.elapsedRealtime();
 
             mainHandler.post(() -> applyTelemetryUpdate(
                     now,
@@ -248,7 +250,7 @@ public class MainActivity extends AppCompatActivity {
                     blockTotal,
                     phaseMode,
                     dumpRemainingSec,
-                    extraObj != null ? extraObj.toString() : telemetryState.extraTelemetryJson
+                    extraTelemetryJson
             ));
         } catch (Exception ignored) {
             // Невалидный JSON игнорируется
