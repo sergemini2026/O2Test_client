@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "O2Check_me_Test"
+rootProject.name = "O2Test_client"
 include ':app'
