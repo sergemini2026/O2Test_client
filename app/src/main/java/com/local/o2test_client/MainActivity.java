@@ -1,13 +1,19 @@
 package com.local.o2test_client;
 
-import android.app.AlertDialog;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
 
@@ -17,53 +23,54 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends AppCompatActivity {
     private static final int BACKGROUND_COLOR = 0xFF1E222A;
+    private static final int STATUS_BG_COLOR = 0xFF262B35;
+    private static final int LOG_BG_COLOR = 0xFF181C23;
 
     // Стандартный период цикла вдох/выдох по умолчанию: 12 с (~0.0833 Гц), соотношение 1/1 (50/50)
-    private static final long TEST_CYCLE_DURATION_MS = 12_000L;
+    private static final long DEFAULT_CYCLE_DURATION_MS = 12_000L;
     private static final String DEFAULT_BREATH_RATIO = "1/1";
-    private static final long FRAME_INTERVAL_MS = 16L;
 
     // Параметры UDP-синхронизации и контроля таймаута при активной трансляции
     private static final int UDP_LISTEN_PORT = 45678;
     private static final int UDP_SOCKET_TIMEOUT_MS = 500;
-    private static final int UDP_BUFFER_SIZE = 2048;
+    private static final int UDP_BUFFER_SIZE = 4096;
     private static final long PACKET_LOSS_TIMEOUT_MS = 2500L;
     private static final long WATCHDOG_CHECK_INTERVAL_MS = 500L;
 
+    // Коэффициент сглаживания тренда ошибки (мс/с)
+    private static final double DRIFT_SMOOTHING_ALPHA = 0.25;
+    private static final double MIN_DRIFT_DT_SEC = 0.02;
+
     private BreatheAnimationView breatheView;
+    private TextView tvStatusLine1;
+    private TextView tvStatusLine2;
+    private TextView tvStatusLine3;
+    private ScrollView logScrollView;
+    private TextView tvLog;
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SessionTelemetryState telemetryState = new SessionTelemetryState();
+    private final SimpleDateFormat logTimeFormat = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
     private final AtomicBoolean udpRunning = new AtomicBoolean(false);
     private Thread udpReceiverThread;
     private DatagramSocket udpSocket;
-    private AlertDialog stopSessionDialog;
 
-    private boolean localTestEnabled = true;
-    private long localCycleOriginElapsedMs = 0L;
-
-    private final Runnable localPacerRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (!localTestEnabled || breatheView == null) {
-                return;
-            }
-            long now = SystemClock.elapsedRealtime();
-            long elapsedInCycle = (now - localCycleOriginElapsedMs) % TEST_CYCLE_DURATION_MS;
-            if (elapsedInCycle < 0L) {
-                elapsedInCycle += TEST_CYCLE_DURATION_MS;
-            }
-            float phase = (float) elapsedInCycle / (float) TEST_CYCLE_DURATION_MS;
-            telemetryState.periodSec = TEST_CYCLE_DURATION_MS / 1000.0f;
-            telemetryState.phase = phase;
-            breatheView.updatePhaseExternal(phase);
-            mainHandler.postDelayed(this, FRAME_INTERVAL_MS);
-        }
-    };
+    // Состояние расчёта мгновенной ошибки (errorSec) и тренда (drift, мс/с)
+    private boolean hasPrevErrorSample = false;
+    private double prevErrorSec = 0.0;
+    private long prevErrorElapsedMs = 0L;
+    private boolean hasSmoothedDrift = false;
+    private double smoothedDriftMsPerSec = 0.0;
+    private String currentErrorFormatted = "--";
+    private String currentDriftFormatted = "--";
 
     private final Runnable sessionWatchdogRunnable = new Runnable() {
         @Override
@@ -76,76 +83,145 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        buildUiLayout();
+        resetErrorAndDriftMetrics();
+        refreshStatusLines();
+        appendLog("[SYNC] Ожидание трансляции мастера на порту " + UDP_LISTEN_PORT);
+    }
 
-        FrameLayout rootLayout = new FrameLayout(this);
-        rootLayout.setLayoutParams(new FrameLayout.LayoutParams(
+    private void buildUiLayout() {
+        float density = getResources().getDisplayMetrics().density;
+
+        LinearLayout rootLayout = new LinearLayout(this);
+        rootLayout.setOrientation(LinearLayout.VERTICAL);
+        rootLayout.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
         rootLayout.setBackgroundColor(BACKGROUND_COLOR);
+        int padH = Math.round(12 * density);
+        int padV = Math.round(8 * density);
+        rootLayout.setPadding(padH, padV, padH, padV);
+
+        // 1. Верхний 3-строчный статусный блок
+        LinearLayout statusContainer = new LinearLayout(this);
+        statusContainer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        statusContainer.setLayoutParams(statusParams);
+        statusContainer.setBackgroundColor(STATUS_BG_COLOR);
+        int stPad = Math.round(8 * density);
+        statusContainer.setPadding(stPad, stPad, stPad, stPad);
+
+        tvStatusLine1 = createStatusLineView(density);
+        tvStatusLine2 = createStatusLineView(density);
+        tvStatusLine3 = createStatusLineView(density);
+
+        statusContainer.addView(tvStatusLine1);
+        statusContainer.addView(tvStatusLine2);
+        statusContainer.addView(tvStatusLine3);
+        rootLayout.addView(statusContainer);
+
+        // 2. Центральный блок — пейсер
+        FrameLayout pacerContainer = new FrameLayout(this);
+        LinearLayout.LayoutParams pacerContainerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1.0f
+        );
+        pacerContainerParams.topMargin = Math.round(8 * density);
+        pacerContainerParams.bottomMargin = Math.round(8 * density);
+        pacerContainer.setLayoutParams(pacerContainerParams);
 
         breatheView = new BreatheAnimationView(this);
         FrameLayout.LayoutParams viewParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
         );
         breatheView.setLayoutParams(viewParams);
         breatheView.setBreathRatio(telemetryState.breathRatio);
+        breatheView.stopMonitoring();
 
-        rootLayout.addView(breatheView);
+        pacerContainer.addView(breatheView);
+        rootLayout.addView(pacerContainer);
+
+        // 3. Нижний блок — компактный прокручиваемый лог
+        logScrollView = new ScrollView(this);
+        int logHeightPx = Math.round(115 * density);
+        LinearLayout.LayoutParams logScrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                logHeightPx
+        );
+        logScrollView.setLayoutParams(logScrollParams);
+        logScrollView.setBackgroundColor(LOG_BG_COLOR);
+        logScrollView.setFillViewport(true);
+
+        tvLog = new TextView(this);
+        tvLog.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        int logPad = Math.round(6 * density);
+        tvLog.setPadding(logPad, logPad, logPad, logPad);
+        tvLog.setTextColor(0xFFB8C2D4);
+        tvLog.setTypeface(Typeface.MONOSPACE);
+        tvLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tvLog.setGravity(Gravity.START | Gravity.TOP);
+
+        logScrollView.addView(tvLog);
+        rootLayout.addView(logScrollView);
+
         setContentView(rootLayout);
+    }
+
+    private TextView createStatusLineView(float density) {
+        TextView tv = new TextView(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        lp.bottomMargin = Math.round(2 * density);
+        tv.setLayoutParams(lp);
+        tv.setTextColor(0xFFE6ECF5);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setSingleLine(true);
+        tv.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        return tv;
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         if (breatheView != null) {
-            breatheView.setBreathRatio(DEFAULT_BREATH_RATIO);
+            breatheView.setBreathRatio(telemetryState.breathRatio);
+            if (!telemetryState.modulationActive) {
+                breatheView.stopMonitoring();
+            }
         }
         startUdpReceiver();
         mainHandler.removeCallbacks(sessionWatchdogRunnable);
         mainHandler.postDelayed(sessionWatchdogRunnable, WATCHDOG_CHECK_INTERVAL_MS);
-
-        if (localTestEnabled) {
-            startLocalTestPacer();
-        }
     }
 
     @Override
     protected void onPause() {
         super.onPause();
-        stopLocalTestPacer();
         mainHandler.removeCallbacks(sessionWatchdogRunnable);
         stopUdpReceiver();
-        dismissStopDialogIfShowing();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        stopLocalTestPacer();
         mainHandler.removeCallbacksAndMessages(null);
         stopUdpReceiver();
-        dismissStopDialogIfShowing();
         if (breatheView != null) {
             breatheView.stopMonitoring();
         }
-    }
-
-    private void startLocalTestPacer() {
-        localCycleOriginElapsedMs = SystemClock.elapsedRealtime();
-        telemetryState.breathRatio = DEFAULT_BREATH_RATIO;
-        telemetryState.periodSec = TEST_CYCLE_DURATION_MS / 1000.0f;
-        if (breatheView != null) {
-            breatheView.setBreathRatio(DEFAULT_BREATH_RATIO);
-        }
-        mainHandler.removeCallbacks(localPacerRunnable);
-        mainHandler.post(localPacerRunnable);
-    }
-
-    private void stopLocalTestPacer() {
-        mainHandler.removeCallbacks(localPacerRunnable);
     }
 
     private void startUdpReceiver() {
@@ -175,8 +251,9 @@ public class MainActivity extends AppCompatActivity {
                         // Битый или некорректный пакет отбрасывается без остановки потока
                     }
                 }
-            } catch (Exception ignored) {
-                // Ошибка открытия/чтения сокета не роняет процесс
+            } catch (Exception e) {
+                final String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                mainHandler.post(() -> appendLog("[SYNC] Ошибка UDP-сокета: " + errMsg));
             } finally {
                 closeUdpSocketQuietly();
             }
@@ -211,35 +288,52 @@ public class MainActivity extends AppCompatActivity {
         try {
             JSONObject json = new JSONObject(payload);
 
-            // Ожидаемые поля трансляции и синхронизации:
-            // broadcastActive (boolean), soloMode (boolean), modulationActive (boolean),
-            // phase (double/float [0..1)), ratio ("1/1" | "1/2"), periodSec (double/float),
-            // modeName (String), blockIndex (int), blockTotal (int), phaseMode (String), dumpRemainingSec (long)
             final boolean soloMode = json.optBoolean("soloMode", false);
             final boolean broadcastActive = !soloMode && json.optBoolean("broadcastActive", true);
             final boolean modulationActive = broadcastActive && json.optBoolean("modulationActive", false);
 
             float rawPhase = (float) json.optDouble("phase", telemetryState.phase);
-            float wrappedPhase = rawPhase % 1.0f;
-            if (wrappedPhase < 0f) {
-                wrappedPhase += 1.0f;
-            }
-            final float normalizedPhase = wrappedPhase;
+            final float normalizedPhase = wrapPhase01(rawPhase);
 
             final String ratio = normalizeRatio(json.optString("ratio", telemetryState.breathRatio));
-            final float periodSec = (float) json.optDouble("periodSec", telemetryState.periodSec);
-            final String modeName = json.optString("modeName", telemetryState.modeName);
-            final int blockIndex = json.optInt("blockIndex", telemetryState.blockIndex);
-            final int blockTotal = json.optInt("blockTotal", telemetryState.blockTotal);
-            final String phaseMode = json.optString("phaseMode", telemetryState.phaseMode);
-            final long dumpRemainingSec = json.optLong("dumpRemainingSec", telemetryState.dumpRemainingSec);
-            final JSONObject extraObj = json.optJSONObject("extra");
-            final String extraTelemetryJson = extraObj != null ? extraObj.toString() : telemetryState.extraTelemetryJson;
+            double rawPeriod = json.optDouble("periodSec", telemetryState.periodSec);
+            final float periodSec = (rawPeriod > 0.05 && !Double.isNaN(rawPeriod) && !Double.isInfinite(rawPeriod))
+                    ? (float) rawPeriod
+                    : telemetryState.periodSec;
 
-            final long now = SystemClock.elapsedRealtime();
+            final long masterElapsedMs = json.optLong("masterElapsedMs", -1L);
+
+            String modeCandidate = json.optString("modeName", "");
+            if (modeCandidate.isEmpty()) {
+                modeCandidate = json.optString("workoutMode", telemetryState.modeName);
+            }
+            final String modeName = modeCandidate;
+
+            int blockIdxCandidate = json.optInt("blockIndex", -1);
+            if (blockIdxCandidate < 0) {
+                blockIdxCandidate = json.optInt("blockNumber", telemetryState.blockIndex);
+            }
+            final int blockIndex = blockIdxCandidate;
+            final int blockTotal = json.optInt("blockTotal", telemetryState.blockTotal);
+
+            final boolean isPstiPhase = json.optBoolean("isPstiPhase", false);
+            String phaseModeCandidate = json.optString("phaseMode", "");
+            if (phaseModeCandidate.isEmpty()) {
+                phaseModeCandidate = isPstiPhase ? "Тест PSTI" : "Тренировка";
+            }
+            final String phaseMode = phaseModeCandidate;
+
+            final Double phim = parseOptionalDouble(json, "phim", "Phm");
+            final Double lfHf = parseOptionalDouble(json, "lfHfRatio", "lfHf50");
+            final Double tp = parseOptionalDouble(json, "totalPower", "tp");
+            final Double ia = parseOptionalDouble(json, "stressIndex", "ia");
+            final Double psti = parseOptionalDouble(json, "pstiScore", "psti");
+
+            final long nowElapsedMs = SystemClock.elapsedRealtime();
 
             mainHandler.post(() -> applyTelemetryUpdate(
-                    now,
+                    nowElapsedMs,
+                    masterElapsedMs,
                     broadcastActive,
                     modulationActive,
                     normalizedPhase,
@@ -249,16 +343,36 @@ public class MainActivity extends AppCompatActivity {
                     blockIndex,
                     blockTotal,
                     phaseMode,
-                    dumpRemainingSec,
-                    extraTelemetryJson
+                    phim,
+                    lfHf,
+                    tp,
+                    ia,
+                    psti
             ));
         } catch (Exception ignored) {
             // Невалидный JSON игнорируется
         }
     }
 
+    private static Double parseOptionalDouble(JSONObject json, String primaryKey, String secondaryKey) {
+        if (json.has(primaryKey) && !json.isNull(primaryKey)) {
+            double v = json.optDouble(primaryKey, Double.NaN);
+            if (!Double.isNaN(v) && !Double.isInfinite(v)) {
+                return v;
+            }
+        }
+        if (secondaryKey != null && json.has(secondaryKey) && !json.isNull(secondaryKey)) {
+            double v = json.optDouble(secondaryKey, Double.NaN);
+            if (!Double.isNaN(v) && !Double.isInfinite(v)) {
+                return v;
+            }
+        }
+        return null;
+    }
+
     private void applyTelemetryUpdate(
-            long packetElapsedMs,
+            long nowElapsedMs,
+            long masterElapsedMs,
             boolean broadcastActive,
             boolean modulationActive,
             float phase,
@@ -268,51 +382,106 @@ public class MainActivity extends AppCompatActivity {
             int blockIndex,
             int blockTotal,
             String phaseMode,
-            long dumpRemainingSec,
-            String extraTelemetryJson
+            Double phim,
+            Double lfHf,
+            Double tp,
+            Double ia,
+            Double psti
     ) {
         if (!broadcastActive) {
-            boolean wasSessionActive = telemetryState.sessionActive;
-            telemetryState.broadcastActive = false;
-            telemetryState.modulationActive = false;
-            telemetryState.sessionActive = false;
-            if (wasSessionActive) {
-                triggerBroadcastStoppedDialog();
-            } else if (breatheView != null && !localTestEnabled) {
-                breatheView.stopMonitoring();
-            }
+            boolean wasActive = telemetryState.sessionActive || telemetryState.broadcastActive;
+            enterStandbyMode(false, wasActive ? "[SYNC] Трансляция отключена мастером. Ожидание." : null);
             return;
         }
 
-        // Активный поток трансляции от мастера отключает локальный тестовый генератор
-        if (localTestEnabled) {
-            localTestEnabled = false;
-            stopLocalTestPacer();
-        }
-
+        boolean wasStandby = !telemetryState.broadcastActive;
         telemetryState.sessionActive = true;
         telemetryState.broadcastActive = true;
         telemetryState.modulationActive = modulationActive;
-        telemetryState.lastPacketElapsedMs = packetElapsedMs;
-        telemetryState.stopDialogShown = false;
-        telemetryState.phase = phase;
+        telemetryState.lastPacketElapsedMs = nowElapsedMs;
         telemetryState.breathRatio = ratio;
         telemetryState.periodSec = periodSec;
         telemetryState.modeName = modeName;
         telemetryState.blockIndex = blockIndex;
         telemetryState.blockTotal = blockTotal;
         telemetryState.phaseMode = phaseMode;
-        telemetryState.dumpRemainingSec = dumpRemainingSec;
-        telemetryState.extraTelemetryJson = extraTelemetryJson;
+
+        if (phim != null) telemetryState.phim = phim;
+        if (lfHf != null) telemetryState.lfHf = lfHf;
+        if (tp != null) telemetryState.tp = tp;
+        if (ia != null) telemetryState.ia = ia;
+        if (psti != null) telemetryState.psti = psti;
+
+        if (wasStandby) {
+            appendLog("[SYNC] Поток трансляции активен.");
+        }
 
         if (breatheView != null) {
             breatheView.setBreathRatio(ratio);
-            if (modulationActive) {
+        }
+
+        if (modulationActive) {
+            telemetryState.phase = phase;
+            if (breatheView != null) {
                 breatheView.updatePhaseExternal(phase);
-            } else {
+            }
+            updateErrorAndDrift(nowElapsedMs, masterElapsedMs, phase, periodSec);
+        } else {
+            telemetryState.phase = 0f;
+            if (breatheView != null) {
                 breatheView.stopMonitoring();
             }
+            resetErrorAndDriftMetrics();
         }
+
+        refreshStatusLines();
+    }
+
+    private void updateErrorAndDrift(long nowElapsedMs, long masterElapsedMs, float receivedPhase, float periodSec) {
+        if (periodSec <= 0.05f) {
+            resetErrorAndDriftMetrics();
+            return;
+        }
+
+        double ageSec = 0.0;
+        if (masterElapsedMs > 0L && nowElapsedMs >= masterElapsedMs) {
+            ageSec = Math.min((nowElapsedMs - masterElapsedMs) / 1000.0, 10.0);
+        }
+
+        double expectedMasterPhase = wrapPhase01((float) (receivedPhase + ageSec / periodSec));
+        // На клиенте фаза ведомая относительно опорной фазы мастера; кратчайшая циклическая разность [-0.5 .. +0.5]
+        double diffCycles = wrapSignedHalf(telemetryState.phase - expectedMasterPhase);
+        double errorSec = diffCycles * periodSec;
+
+        if (hasPrevErrorSample && nowElapsedMs > prevErrorElapsedMs) {
+            double dtSec = (nowElapsedMs - prevErrorElapsedMs) / 1000.0;
+            if (dtSec >= MIN_DRIFT_DT_SEC && dtSec <= 5.0) {
+                double instantDriftMsPerSec = ((errorSec - prevErrorSec) / dtSec) * 1000.0;
+                if (!hasSmoothedDrift) {
+                    smoothedDriftMsPerSec = instantDriftMsPerSec;
+                    hasSmoothedDrift = true;
+                } else {
+                    smoothedDriftMsPerSec = DRIFT_SMOOTHING_ALPHA * instantDriftMsPerSec
+                            + (1.0 - DRIFT_SMOOTHING_ALPHA) * smoothedDriftMsPerSec;
+                }
+                currentDriftFormatted = formatSignedOneDecimal(smoothedDriftMsPerSec) + "ms/s";
+            }
+        }
+
+        prevErrorSec = errorSec;
+        prevErrorElapsedMs = nowElapsedMs;
+        hasPrevErrorSample = true;
+        currentErrorFormatted = formatSignedTwoDecimals(errorSec) + "s";
+    }
+
+    private void resetErrorAndDriftMetrics() {
+        hasPrevErrorSample = false;
+        prevErrorSec = 0.0;
+        prevErrorElapsedMs = 0L;
+        hasSmoothedDrift = false;
+        smoothedDriftMsPerSec = 0.0;
+        currentErrorFormatted = "--";
+        currentDriftFormatted = "--";
     }
 
     private void checkPacketTimeout() {
@@ -321,56 +490,130 @@ public class MainActivity extends AppCompatActivity {
         }
         long elapsedSinceLastPacket = SystemClock.elapsedRealtime() - telemetryState.lastPacketElapsedMs;
         if (elapsedSinceLastPacket >= PACKET_LOSS_TIMEOUT_MS) {
-            telemetryState.broadcastActive = false;
-            telemetryState.modulationActive = false;
-            telemetryState.sessionActive = false;
-            triggerBroadcastStoppedDialog();
+            enterStandbyMode(false, String.format(
+                    Locale.US,
+                    "[SYNC] Сигнал трансляции потерян (>%.1f с). Переход в ожидание.",
+                    PACKET_LOSS_TIMEOUT_MS / 1000.0
+            ));
         }
     }
 
-    private void triggerBroadcastStoppedDialog() {
-        if (isFinishing() || isDestroyed()) {
-            return;
+    private void enterStandbyMode(boolean preserveMetrics, String logMessage) {
+        telemetryState.sessionActive = false;
+        telemetryState.broadcastActive = false;
+        telemetryState.modulationActive = false;
+        telemetryState.phase = 0f;
+        telemetryState.phaseMode = "Ожидание";
+
+        if (!preserveMetrics) {
+            telemetryState.modeName = "";
+            telemetryState.blockIndex = 0;
+            telemetryState.blockTotal = 0;
+            telemetryState.phim = null;
+            telemetryState.lfHf = null;
+            telemetryState.tp = null;
+            telemetryState.ia = null;
+            telemetryState.psti = null;
         }
+
+        resetErrorAndDriftMetrics();
+
         if (breatheView != null) {
             breatheView.stopMonitoring();
         }
-        if (telemetryState.stopDialogShown) {
-            return;
+
+        refreshStatusLines();
+
+        if (logMessage != null && !logMessage.isEmpty()) {
+            appendLog(logMessage);
         }
-        telemetryState.stopDialogShown = true;
-
-        dismissStopDialogIfShowing();
-
-        stopSessionDialog = new AlertDialog.Builder(this)
-                .setTitle("Трансляция остановлена")
-                .setMessage("Сигнал трансляции завершён или потерян. Выйти из приложения или продолжить ожидание?")
-                .setCancelable(false)
-                .setPositiveButton("Продолжить", (dialog, which) -> {
-                    telemetryState.sessionActive = false;
-                    telemetryState.broadcastActive = false;
-                    telemetryState.modulationActive = false;
-                    telemetryState.stopDialogShown = false;
-                    if (breatheView != null) {
-                        breatheView.stopMonitoring();
-                    }
-                })
-                .setNegativeButton("Выход", (dialog, which) -> finish())
-                .create();
-
-        stopSessionDialog.show();
     }
 
-    private void dismissStopDialogIfShowing() {
-        if (stopSessionDialog != null) {
-            try {
-                if (stopSessionDialog.isShowing()) {
-                    stopSessionDialog.dismiss();
-                }
-            } catch (Exception ignored) {
-            }
-            stopSessionDialog = null;
+    private void refreshStatusLines() {
+        if (tvStatusLine1 == null || tvStatusLine2 == null || tvStatusLine3 == null) {
+            return;
         }
+
+        String modeText = (telemetryState.modeName != null && !telemetryState.modeName.isEmpty())
+                ? telemetryState.modeName : "--";
+        String blockText = (telemetryState.blockIndex > 0 && telemetryState.blockTotal > 0)
+                ? (telemetryState.blockIndex + "/" + telemetryState.blockTotal) : "--/--";
+        String phaseModeText = (telemetryState.phaseMode != null && !telemetryState.phaseMode.isEmpty())
+                ? telemetryState.phaseMode : (telemetryState.modulationActive ? "Тренировка" : "Ожидание");
+
+        tvStatusLine1.setText(String.format(
+                Locale.US,
+                "mode: %s | block: %s | phaseMode: %s",
+                modeText, blockText, phaseModeText
+        ));
+
+        tvStatusLine2.setText(String.format(
+                Locale.US,
+                "Phm: %s | LF/HF: %s | TP: %s | IA: %s | PSTI: %s",
+                formatMetric(telemetryState.phim, "%.2f", ""),
+                formatMetric(telemetryState.lfHf, "%.2f", ""),
+                formatMetric(telemetryState.tp, "%.0f", " ms²"),
+                formatMetric(telemetryState.ia, "%.0f", "%"),
+                formatMetric(telemetryState.psti, "%.1f", "%")
+        ));
+
+        float phaseToShow = telemetryState.modulationActive ? wrapPhase01(telemetryState.phase) : 0f;
+        tvStatusLine3.setText(String.format(
+                Locale.US,
+                "phase: %.2f | err: %s | drift: %s",
+                phaseToShow,
+                currentErrorFormatted,
+                currentDriftFormatted
+        ));
+    }
+
+    private static String formatMetric(Double val, String pattern, String suffix) {
+        if (val == null || Double.isNaN(val) || Double.isInfinite(val)) {
+            return "--";
+        }
+        return String.format(Locale.US, pattern, val) + suffix;
+    }
+
+    private static String formatSignedTwoDecimals(double value) {
+        if (Math.abs(value) < 0.005) {
+            return "0.00";
+        }
+        return String.format(Locale.US, "%+.2f", value);
+    }
+
+    private static String formatSignedOneDecimal(double value) {
+        if (Math.abs(value) < 0.05) {
+            return "0.0";
+        }
+        return String.format(Locale.US, "%+.1f", value);
+    }
+
+    private void appendLog(String message) {
+        if (tvLog == null || message == null) {
+            return;
+        }
+        String stamp = logTimeFormat.format(new Date());
+        String line = "[" + stamp + "] " + message + "\n";
+        tvLog.append(line);
+        if (logScrollView != null) {
+            logScrollView.post(() -> logScrollView.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private static float wrapPhase01(float rawPhase) {
+        float p = rawPhase % 1.0f;
+        if (p < 0f) {
+            p += 1.0f;
+        }
+        return p;
+    }
+
+    private static double wrapSignedHalf(double delta) {
+        double d = (delta + 0.5) % 1.0;
+        if (d < 0.0) {
+            d += 1.0;
+        }
+        return d - 0.5;
     }
 
     private static String normalizeRatio(String ratio) {
@@ -380,29 +623,25 @@ public class MainActivity extends AppCompatActivity {
         return DEFAULT_BREATH_RATIO;
     }
 
-    /**
-     * Модель состояния сессии с заделом на расширение телеметрии под AR-очки
-     * (режим, блок тренировочной фазы, тип фазы, остаток дампа и доп. данные).
-     */
     public static final class SessionTelemetryState {
         public boolean sessionActive = false;
         public boolean broadcastActive = false;
         public boolean modulationActive = false;
         public long lastPacketElapsedMs = 0L;
-        public boolean stopDialogShown = false;
 
         public float phase = 0f;
         public String breathRatio = DEFAULT_BREATH_RATIO;
-        public float periodSec = TEST_CYCLE_DURATION_MS / 1000.0f;
+        public float periodSec = DEFAULT_CYCLE_DURATION_MS / 1000.0f;
 
-        // Поля статуса для будущего вывода на AR-очки
         public String modeName = "";
         public int blockIndex = 0;
         public int blockTotal = 0;
-        public String phaseMode = "";
-        public long dumpRemainingSec = 0L;
+        public String phaseMode = "Ожидание";
 
-        // Резерв под дополнительные данные (например, сводка/точки графиков)
-        public String extraTelemetryJson = null;
+        public Double phim = null;
+        public Double lfHf = null;
+        public Double tp = null;
+        public Double ia = null;
+        public Double psti = null;
     }
 }
