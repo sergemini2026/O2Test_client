@@ -1,6 +1,5 @@
 package com.local.o2test_client;
 
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -21,6 +20,7 @@ import org.json.JSONObject;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -41,6 +41,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int UDP_LISTEN_PORT = 45678;
     private static final int UDP_SOCKET_TIMEOUT_MS = 500;
     private static final int UDP_BUFFER_SIZE = 4096;
+    private static final long UDP_THREAD_JOIN_MS = 300L;
     private static final long PACKET_LOSS_TIMEOUT_MS = 2500L;
     private static final long WATCHDOG_CHECK_INTERVAL_MS = 500L;
 
@@ -228,16 +229,21 @@ public class MainActivity extends AppCompatActivity {
         if (udpRunning.getAndSet(true)) {
             return;
         }
+        closeUdpSocketQuietly();
         udpReceiverThread = new Thread(() -> {
             byte[] buffer = new byte[UDP_BUFFER_SIZE];
+            DatagramSocket localSocket = null;
             try {
-                udpSocket = new DatagramSocket(UDP_LISTEN_PORT);
-                udpSocket.setSoTimeout(UDP_SOCKET_TIMEOUT_MS);
+                localSocket = new DatagramSocket(null);
+                localSocket.setReuseAddress(true);
+                localSocket.bind(new InetSocketAddress(UDP_LISTEN_PORT));
+                localSocket.setSoTimeout(UDP_SOCKET_TIMEOUT_MS);
+                udpSocket = localSocket;
 
                 while (udpRunning.get()) {
                     DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                     try {
-                        udpSocket.receive(packet);
+                        localSocket.receive(packet);
                         String payload = new String(
                                 packet.getData(),
                                 packet.getOffset(),
@@ -255,7 +261,10 @@ public class MainActivity extends AppCompatActivity {
                 final String errMsg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                 mainHandler.post(() -> appendLog("[SYNC] Ошибка UDP-сокета: " + errMsg));
             } finally {
-                closeUdpSocketQuietly();
+                if (udpSocket == localSocket) {
+                    udpSocket = null;
+                }
+                closeSocketInstance(localSocket);
             }
         }, "O2TestClient-UdpReceiver");
         udpReceiverThread.setDaemon(true);
@@ -265,19 +274,36 @@ public class MainActivity extends AppCompatActivity {
     private void stopUdpReceiver() {
         udpRunning.set(false);
         closeUdpSocketQuietly();
-        if (udpReceiverThread != null) {
-            udpReceiverThread.interrupt();
-            udpReceiverThread = null;
+        Thread threadToJoin = udpReceiverThread;
+        udpReceiverThread = null;
+        if (threadToJoin != null) {
+            threadToJoin.interrupt();
+            if (Thread.currentThread() != threadToJoin) {
+                try {
+                    threadToJoin.join(UDP_THREAD_JOIN_MS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
     private void closeUdpSocketQuietly() {
-        if (udpSocket != null) {
+        DatagramSocket socketRef = udpSocket;
+        udpSocket = null;
+        closeSocketInstance(socketRef);
+    }
+
+    private static void closeSocketInstance(DatagramSocket socket) {
+        if (socket != null) {
             try {
-                udpSocket.close();
+                socket.disconnect();
             } catch (Exception ignored) {
             }
-            udpSocket = null;
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+            }
         }
     }
 
