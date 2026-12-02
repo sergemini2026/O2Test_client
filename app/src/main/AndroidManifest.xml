@@ -12,7 +12,7 @@
         android:theme="@style/Theme.AppCompat.NoActionBar">
 
         <activity
-            android:name=".MainActivity"
+            android:name=".MainActivity_client"
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout">
             <intent-filter>
