@@ -33,6 +33,9 @@ public class MainActivity_client extends AppCompatActivity {
     private static final int STATUS_BG_COLOR = 0xFF262B35;
     private static final int LOG_BG_COLOR = 0xFF181C23;
 
+    // Высота нижнего блока лога под ~2 строки текста (11sp) с вертикальными отступами
+    private static final int LOG_TWO_LINES_HEIGHT_DP = 42;
+
     // Стандартный период цикла вдох/выдох по умолчанию: 12 с (~0.0833 Гц), соотношение 1/1 (50/50)
     private static final long DEFAULT_CYCLE_DURATION_MS = 12_000L;
     private static final String DEFAULT_BREATH_RATIO = "1/1";
@@ -149,9 +152,9 @@ public class MainActivity_client extends AppCompatActivity {
         pacerContainer.addView(breatheView);
         rootLayout.addView(pacerContainer);
 
-        // 3. Нижний блок — компактный прокручиваемый лог
+        // 3. Нижний блок — компактный прокручиваемый лог (~2 строки)
         logScrollView = new ScrollView(this);
-        int logHeightPx = Math.round(115 * density);
+        int logHeightPx = Math.round(LOG_TWO_LINES_HEIGHT_DP * density);
         LinearLayout.LayoutParams logScrollParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 logHeightPx
