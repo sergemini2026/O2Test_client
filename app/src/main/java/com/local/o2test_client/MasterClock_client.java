@@ -122,7 +122,8 @@ public class MasterClock_client {
             // Плавное приближение baseDurationMs к targetDurationMs на границах цикла без резких рывков
             if (baseDurationMs != targetDurationMs && (currentPhaseValue < 0.05f || currentPhaseValue > 0.95f)) {
                 long diff = targetDurationMs - baseDurationMs;
-                long step = Math.signum(diff) * Math.min(Math.abs(diff), MAX_PERIOD_STEP_MS);
+                long absStep = Math.min(Math.abs(diff), MAX_PERIOD_STEP_MS);
+                long step = (diff < 0L) ? -absStep : absStep;
                 baseDurationMs = Math.max(MIN_DURATION_MS, Math.min(MAX_DURATION_MS, baseDurationMs + step));
             }
 
