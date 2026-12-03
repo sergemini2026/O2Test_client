@@ -63,6 +63,7 @@ public class MainActivity_client extends AppCompatActivity {
     private static final double MIN_DRIFT_DT_SEC = 0.02;
 
     private BreatheAnimationView_client breatheView;
+    private MasterClock_client masterClockClient;
     private TextView tvStatusLine1;
     private TextView tvStatusLine2;
     private TextView tvStatusLine3;
@@ -114,9 +115,25 @@ public class MainActivity_client extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUiLayout();
+        initMasterClockClient();
         resetErrorAndDriftMetrics();
         refreshStatusLines();
         appendLog("[SYNC] Ожидание трансляции мастера на порту " + UDP_LISTEN_PORT);
+    }
+
+    private void initMasterClockClient() {
+        masterClockClient = new MasterClock_client(phase -> {
+            if (!screenActive.get()) {
+                return;
+            }
+            telemetryState.phase = phase;
+            if (breatheView != null) {
+                breatheView.updatePhaseExternal(phase);
+            }
+            refreshStatusLines();
+        });
+        masterClockClient.setPhaseLeadOffset(0.0f);
+        masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
     }
 
     private void buildUiLayout() {
@@ -233,6 +250,13 @@ public class MainActivity_client extends AppCompatActivity {
                 breatheView.stopMonitoring();
             }
         }
+        if (masterClockClient != null) {
+            masterClockClient.setPhaseLeadOffset(0.0f);
+            masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
+            if (!telemetryState.modulationActive && masterClockClient.isRunning()) {
+                masterClockClient.stop();
+            }
+        }
         startUdpReceiver();
         sendDiscoveryHelloAsync();
 
@@ -249,6 +273,7 @@ public class MainActivity_client extends AppCompatActivity {
         screenActive.set(false);
         mainHandler.removeCallbacks(discoverySenderRunnable);
         mainHandler.removeCallbacks(sessionWatchdogRunnable);
+        stopClockSafely();
         stopUdpReceiver();
     }
 
@@ -257,10 +282,17 @@ public class MainActivity_client extends AppCompatActivity {
         super.onDestroy();
         screenActive.set(false);
         mainHandler.removeCallbacksAndMessages(null);
+        stopClockSafely();
         stopUdpReceiver();
         discoveryExecutor.shutdownNow();
         if (breatheView != null) {
             breatheView.stopMonitoring();
+        }
+    }
+
+    private void stopClockSafely() {
+        if (masterClockClient != null && masterClockClient.isRunning()) {
+            masterClockClient.stop();
         }
     }
 
@@ -584,12 +616,27 @@ public class MainActivity_client extends AppCompatActivity {
         }
 
         if (modulationActive) {
-            telemetryState.phase = phase;
-            if (breatheView != null) {
-                breatheView.updatePhaseExternal(phase);
+            long durationMs = Math.round(periodSec * 1000L);
+            if (masterClockClient != null) {
+                masterClockClient.setBaseDurationMs(durationMs);
+                if (!masterClockClient.isRunning()) {
+                    telemetryState.phase = phase;
+                    if (breatheView != null) {
+                        breatheView.updatePhaseExternal(phase);
+                    }
+                    masterClockClient.start(phase);
+                } else {
+                    masterClockClient.adjustPhase(phase);
+                }
+            } else {
+                telemetryState.phase = phase;
+                if (breatheView != null) {
+                    breatheView.updatePhaseExternal(phase);
+                }
             }
             updateErrorAndDrift(nowElapsedMs, masterElapsedMs, phase, periodSec);
         } else {
+            stopClockSafely();
             telemetryState.phase = 0f;
             if (breatheView != null) {
                 breatheView.stopMonitoring();
@@ -662,6 +709,7 @@ public class MainActivity_client extends AppCompatActivity {
     }
 
     private void enterStandbyMode(boolean preserveMetrics, String logMessage) {
+        stopClockSafely();
         telemetryState.sessionActive = false;
         telemetryState.broadcastActive = false;
         telemetryState.modulationActive = false;
