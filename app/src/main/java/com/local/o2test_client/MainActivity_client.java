@@ -20,12 +20,20 @@ import org.json.JSONObject;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity_client extends AppCompatActivity {
@@ -40,11 +48,13 @@ public class MainActivity_client extends AppCompatActivity {
     private static final long DEFAULT_CYCLE_DURATION_MS = 12_000L;
     private static final String DEFAULT_BREATH_RATIO = "1/1";
 
-    // Параметры UDP-синхронизации и контроля таймаута при активной трансляции
+    // Параметры UDP-синхронизации, обнаружения мастера и контроля таймаута при активной трансляции
     private static final int UDP_LISTEN_PORT = 45678;
+    private static final int UDP_DISCOVERY_PORT = 45679;
     private static final int UDP_SOCKET_TIMEOUT_MS = 500;
     private static final int UDP_BUFFER_SIZE = 4096;
     private static final long UDP_THREAD_JOIN_MS = 300L;
+    private static final long DISCOVERY_INTERVAL_MS = 1500L;
     private static final long PACKET_LOSS_TIMEOUT_MS = 2500L;
     private static final long WATCHDOG_CHECK_INTERVAL_MS = 500L;
 
@@ -60,10 +70,12 @@ public class MainActivity_client extends AppCompatActivity {
     private TextView tvLog;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService discoveryExecutor = Executors.newSingleThreadExecutor();
     private final SessionTelemetryState telemetryState = new SessionTelemetryState();
     private final SimpleDateFormat logTimeFormat = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
     private final AtomicBoolean udpRunning = new AtomicBoolean(false);
+    private final AtomicBoolean screenActive = new AtomicBoolean(false);
     private Thread udpReceiverThread;
     private DatagramSocket udpSocket;
 
@@ -76,9 +88,23 @@ public class MainActivity_client extends AppCompatActivity {
     private String currentErrorFormatted = "--";
     private String currentDriftFormatted = "--";
 
+    private final Runnable discoverySenderRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!screenActive.get()) {
+                return;
+            }
+            sendDiscoveryHelloAsync();
+            mainHandler.postDelayed(this, DISCOVERY_INTERVAL_MS);
+        }
+    };
+
     private final Runnable sessionWatchdogRunnable = new Runnable() {
         @Override
         public void run() {
+            if (!screenActive.get()) {
+                return;
+            }
             checkPacketTimeout();
             mainHandler.postDelayed(this, WATCHDOG_CHECK_INTERVAL_MS);
         }
@@ -200,6 +226,7 @@ public class MainActivity_client extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        screenActive.set(true);
         if (breatheView != null) {
             breatheView.setBreathRatio(telemetryState.breathRatio);
             if (!telemetryState.modulationActive) {
@@ -207,6 +234,11 @@ public class MainActivity_client extends AppCompatActivity {
             }
         }
         startUdpReceiver();
+        sendDiscoveryHelloAsync();
+
+        mainHandler.removeCallbacks(discoverySenderRunnable);
+        mainHandler.postDelayed(discoverySenderRunnable, DISCOVERY_INTERVAL_MS);
+
         mainHandler.removeCallbacks(sessionWatchdogRunnable);
         mainHandler.postDelayed(sessionWatchdogRunnable, WATCHDOG_CHECK_INTERVAL_MS);
     }
@@ -214,6 +246,8 @@ public class MainActivity_client extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        screenActive.set(false);
+        mainHandler.removeCallbacks(discoverySenderRunnable);
         mainHandler.removeCallbacks(sessionWatchdogRunnable);
         stopUdpReceiver();
     }
@@ -221,10 +255,110 @@ public class MainActivity_client extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        screenActive.set(false);
         mainHandler.removeCallbacksAndMessages(null);
         stopUdpReceiver();
+        discoveryExecutor.shutdownNow();
         if (breatheView != null) {
             breatheView.stopMonitoring();
+        }
+    }
+
+    /**
+     * Отправляет короткий пакет обнаружения на порт мастера (UDP_DISCOVERY_PORT) по локальным broadcast-адресам
+     * и 255.255.255.255, чтобы мастер динамически добавил IP клиента без перекомпиляции.
+     */
+    private void sendDiscoveryHelloAsync() {
+        if (discoveryExecutor.isShutdown()) {
+            return;
+        }
+        discoveryExecutor.execute(() -> {
+            try {
+                byte[] payload = "{\"type\":\"client_hello\"}".getBytes(StandardCharsets.UTF_8);
+                Set<InetAddress> targets = collectClientDiscoveryTargets();
+                if (targets.isEmpty()) {
+                    return;
+                }
+                try (DatagramSocket socket = new DatagramSocket()) {
+                    socket.setBroadcast(true);
+                    for (InetAddress target : targets) {
+                        try {
+                            DatagramPacket packet = new DatagramPacket(
+                                    payload,
+                                    payload.length,
+                                    target,
+                                    UDP_DISCOVERY_PORT
+                            );
+                            socket.send(packet);
+                        } catch (Exception ignored) {
+                            // Отдельный неактивный интерфейс не должен прерывать отправку по остальным адресам
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private static Set<InetAddress> collectClientDiscoveryTargets() {
+        Set<InetAddress> targets = new LinkedHashSet<>();
+        try {
+            targets.add(InetAddress.getByName("255.255.255.255"));
+        } catch (Exception ignored) {
+        }
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            if (interfaces != null) {
+                while (interfaces.hasMoreElements()) {
+                    NetworkInterface ni = interfaces.nextElement();
+                    if (!ni.isUp() || ni.isLoopback()) {
+                        continue;
+                    }
+                    for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                        InetAddress broadcast = ia.getBroadcast();
+                        if (broadcast != null) {
+                            targets.add(broadcast);
+                        }
+                        InetAddress computed = computeIpv4Broadcast(
+                                ia.getAddress(),
+                                ia.getNetworkPrefixLength()
+                        );
+                        if (computed != null) {
+                            targets.add(computed);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return targets;
+    }
+
+    private static InetAddress computeIpv4Broadcast(InetAddress addr, short prefixLength) {
+        if (addr == null || prefixLength <= 0 || prefixLength > 32) {
+            return null;
+        }
+        byte[] ipBytes = addr.getAddress();
+        if (ipBytes == null || ipBytes.length != 4) {
+            return null;
+        }
+        int mask = (prefixLength == 32) ? 0xFFFFFFFF : (-1 << (32 - prefixLength));
+        int ipInt = ((ipBytes[0] & 0xFF) << 24)
+                | ((ipBytes[1] & 0xFF) << 16)
+                | ((ipBytes[2] & 0xFF) << 8)
+                | (ipBytes[3] & 0xFF);
+        int broadcastInt = ipInt | (~mask);
+
+        byte[] out = new byte[]{
+                (byte) ((broadcastInt >>> 24) & 0xFF),
+                (byte) ((broadcastInt >>> 16) & 0xFF),
+                (byte) ((broadcastInt >>> 8) & 0xFF),
+                (byte) (broadcastInt & 0xFF)
+        };
+        try {
+            return InetAddress.getByAddress(out);
+        } catch (Exception e) {
+            return null;
         }
     }
 
