@@ -1,6 +1,7 @@
 package com.local.o2test_client;
 
 import android.animation.ValueAnimator;
+import android.os.SystemClock;
 import android.view.animation.LinearInterpolator;
 
 public class MasterClock_client {
@@ -11,24 +12,40 @@ public class MasterClock_client {
     private static final float MAX_PHASE_LEAD_OFFSET = 0.45f;
     private static final float DEFAULT_PHASE_LEAD_OFFSET = 0.0f;
 
-    // Минимальный допуск рассогласования фазы [0..0.5] для первого этапа (быстрое попадание в фазу)
+    // Допуск и пороги демпфирования для гашения автоколебаний при смене периода
     private static final float MIN_CORRECTION_DEADBAND = 0.005f;
-    private static final float DEFAULT_CORRECTION_DEADBAND = 0.005f;
-    // Порог крупного рассогласования для мгновенного захвата фазы на первом этапе
-    private static final float SNAP_THRESHOLD = 0.08f;
-    private static final long MAX_PERIOD_STEP_MS = 500L;
+    private static final float DEFAULT_CORRECTION_DEADBAND = 0.020f;
+    private static final float LARGE_ERROR_THRESHOLD = 0.14f;
+    private static final long MAX_PERIOD_STEP_MS = 250L;
+
+    // Коэффициенты сглаживания тренда ошибки (CTd) и темпа периода (CTp)
+    private static final float ERROR_TREND_ALPHA = 0.35f;
+    private static final float TEMPO_ALPHA = 0.35f;
+    private static final long PERIOD_CHANGE_THRESHOLD_MS = 150L;
+    private static final float MIN_DT_SEC = 0.02f;
+    private static final float MAX_DT_SEC = 5.0f;
 
     private ValueAnimator clockAnimator;
     private boolean isRunning = false;
     private MasterClockListener listener;
     private float currentPhaseValue = 0f;
 
-    // Упреждение на клиенте отключено (0.0f)
+    // Упреждение фазы на клиенте (по умолчанию 0.0f)
     private float phaseLeadOffset = DEFAULT_PHASE_LEAD_OFFSET;
 
-    // Базовая длительность текущего цикла и целевая длительность (мс), задаваемая из periodSec * 1000L
+    // Текущая и целевая длительность цикла (мс)
     private long baseDurationMs = DEFAULT_DURATION_MS;
     private long targetDurationMs = DEFAULT_DURATION_MS;
+
+    // Состояние оценки тренда ошибки (CTd, циклов/с) и темпа периода (CTp, мс/с)
+    private boolean hasPrevSyncSample = false;
+    private long prevSyncElapsedMs = 0L;
+    private float prevPhaseDiff = 0f;
+    private float errorTrendCyclesPerSec = 0f;
+
+    private long prevTargetDurationMs = DEFAULT_DURATION_MS;
+    private float periodTempoMsPerSec = 0f;
+    private float dampingGain = 0.35f;
 
     public interface MasterClockListener {
         void onTick(float phase);
@@ -72,13 +89,27 @@ public class MasterClock_client {
 
     public void setBaseDurationMs(long durationMs) {
         long clamped = Math.max(MIN_DURATION_MS, Math.min(MAX_DURATION_MS, durationMs));
+        long nowMs = SystemClock.elapsedRealtime();
+
+        if (hasPrevSyncSample && nowMs > prevSyncElapsedMs) {
+            float dtSec = (nowMs - prevSyncElapsedMs) / 1000.0f;
+            if (dtSec >= MIN_DT_SEC && dtSec <= MAX_DT_SEC) {
+                float instantTempo = (clamped - prevTargetDurationMs) / dtSec;
+                periodTempoMsPerSec = TEMPO_ALPHA * instantTempo + (1.0f - TEMPO_ALPHA) * periodTempoMsPerSec;
+            }
+        }
+
+        long periodDelta = Math.abs(clamped - this.targetDurationMs);
+        this.prevTargetDurationMs = this.targetDurationMs;
         this.targetDurationMs = clamped;
+
         if (!isRunning || clockAnimator == null || !clockAnimator.isRunning()) {
             this.baseDurationMs = clamped;
-        } else if (this.baseDurationMs != clamped) {
-            this.baseDurationMs = clamped;
-            float currentAnimatedValue = getCurrentAnimatedPhase();
-            createAndStartAnimator(currentAnimatedValue, this.baseDurationMs);
+            this.dampingGain = 0.35f;
+        } else if (periodDelta >= PERIOD_CHANGE_THRESHOLD_MS) {
+            // При смене периода гасим импульс коррекции, чтобы не раскачивать маятник
+            this.dampingGain = 0.20f;
+            this.errorTrendCyclesPerSec *= 0.25f;
         }
     }
 
@@ -90,35 +121,26 @@ public class MasterClock_client {
         return targetDurationMs;
     }
 
+    public float getErrorTrendCyclesPerSec() {
+        return errorTrendCyclesPerSec;
+    }
+
+    public float getPeriodTempoMsPerSec() {
+        return periodTempoMsPerSec;
+    }
+
     public void start(float initialPhase) {
         if (isRunning) {
-            setPhaseDirect(initialPhase);
+            adjustPhase(initialPhase);
             return;
         }
         isRunning = true;
+        resetDynamicsState();
 
         float normalizedPhase = wrapPhase01(initialPhase);
         currentPhaseValue = normalizedPhase;
         baseDurationMs = targetDurationMs;
 
-        createAndStartAnimator(normalizedPhase, baseDurationMs);
-        if (listener != null) {
-            listener.onTick(currentPhaseValue);
-        }
-    }
-
-    /**
-     * Прямая установка фазы с перезапуском цикла от указанной точки без задержки.
-     */
-    public void setPhaseDirect(float phase) {
-        if (Float.isNaN(phase) || Float.isInfinite(phase)) {
-            return;
-        }
-        float normalizedPhase = wrapPhase01(phase);
-        currentPhaseValue = normalizedPhase;
-        if (!isRunning) {
-            return;
-        }
         createAndStartAnimator(normalizedPhase, baseDurationMs);
         if (listener != null) {
             listener.onTick(currentPhaseValue);
@@ -166,14 +188,14 @@ public class MasterClock_client {
     }
 
     /**
-     * Подстройка фазы с минимальным допуском (0.005f) и быстрым захватом при крупном расхождении.
+     * Демпфированная фазовая коррекция с допуском по умолчанию (0.020f).
      */
     public void adjustPhase(float targetPhase) {
         adjustPhaseIfNeeded(targetPhase, DEFAULT_CORRECTION_DEADBAND);
     }
 
     /**
-     * Коррекция фазы с учётом порога допуска и быстрого попадания в фазу на первом этапе.
+     * Коррекция фазы с учётом тренда ошибки (CTd) и темпа периода (CTp) для гашения автоколебаний.
      */
     public void adjustPhaseIfNeeded(float targetPhase, float deadband) {
         if (!isRunning || clockAnimator == null || !clockAnimator.isRunning()) {
@@ -183,52 +205,76 @@ public class MasterClock_client {
             return;
         }
 
+        long nowMs = SystemClock.elapsedRealtime();
         float normTarget = wrapPhase01(targetPhase + phaseLeadOffset);
-        float diff = normTarget - currentPhaseValue;
-        if (diff > 0.5f) {
-            diff -= 1.0f;
-        } else if (diff < -0.5f) {
-            diff += 1.0f;
+        float diff = wrapSignedHalfFloat(normTarget - currentPhaseValue);
+        float absDiff = Math.abs(diff);
+
+        if (hasPrevSyncSample && nowMs > prevSyncElapsedMs) {
+            float dtSec = (nowMs - prevSyncElapsedMs) / 1000.0f;
+            if (dtSec >= MIN_DT_SEC && dtSec <= MAX_DT_SEC) {
+                float instantTrend = (absDiff - Math.abs(prevPhaseDiff)) / dtSec;
+                errorTrendCyclesPerSec = ERROR_TREND_ALPHA * instantTrend
+                        + (1.0f - ERROR_TREND_ALPHA) * errorTrendCyclesPerSec;
+
+                boolean signFlipped = (prevPhaseDiff * diff) < 0f;
+                boolean errorShrinking = errorTrendCyclesPerSec < 0f;
+                boolean tempoChangingFast = Math.abs(periodTempoMsPerSec) > 250.0f;
+
+                if (signFlipped) {
+                    // При смене знака ошибки гасим подстройку, чтобы избежать перерегулирования
+                    dampingGain = Math.max(0.12f, dampingGain * 0.5f);
+                } else if (errorShrinking && !tempoChangingFast) {
+                    // Ошибка уже уменьшается к нулю — ослабляем воздействие
+                    dampingGain = Math.max(0.15f, dampingGain * 0.75f);
+                } else {
+                    // Ошибка растёт или удерживается — плавно повышаем усиление в безопасных пределах
+                    dampingGain = Math.min(0.45f, dampingGain + 0.05f);
+                }
+            }
         }
 
+        prevPhaseDiff = diff;
+        prevSyncElapsedMs = nowMs;
+        hasPrevSyncSample = true;
+
         float safeDeadband = Math.max(MIN_CORRECTION_DEADBAND, deadband);
-        float absDiff = Math.abs(diff);
         if (absDiff <= safeDeadband) {
             return;
         }
 
-        // На первом этапе при заметном расхождении захватываем фазу напрямую, чтобы быстро встать в такт
-        if (absDiff >= SNAP_THRESHOLD) {
-            setPhaseDirect(normTarget);
-            return;
-        }
+        // Демпфированное изменение длительности цикла без резкого маятникового перелёта
+        float effectiveDiff = Math.min(absDiff, LARGE_ERROR_THRESHOLD) * Math.signum(diff);
+        float rateScale = 1.0f - (effectiveDiff * dampingGain);
+        long adjustedDuration = (long) (baseDurationMs * rateScale);
 
-        long adjustedDuration = (long) (baseDurationMs * (1.0f - (diff * 0.7f)));
-        long minLimit = (long) (baseDurationMs * 0.70f);
-        long maxLimit = (long) (baseDurationMs * 1.30f);
+        long minLimit = (long) (baseDurationMs * 0.85f);
+        long maxLimit = (long) (baseDurationMs * 1.15f);
         if (adjustedDuration < minLimit) {
             adjustedDuration = minLimit;
         } else if (adjustedDuration > maxLimit) {
             adjustedDuration = maxLimit;
         }
 
-        float currentAnimatedValue = getCurrentAnimatedPhase();
+        Object rawAnimated = clockAnimator.getAnimatedValue();
+        float currentAnimatedValue = (rawAnimated instanceof Float) ? wrapPhase01((Float) rawAnimated) : currentPhaseValue;
         createAndStartAnimator(currentAnimatedValue, adjustedDuration);
     }
 
-    private float getCurrentAnimatedPhase() {
-        if (clockAnimator != null) {
-            Object rawAnimated = clockAnimator.getAnimatedValue();
-            if (rawAnimated instanceof Float) {
-                return wrapPhase01((Float) rawAnimated);
-            }
-        }
-        return currentPhaseValue;
+    private void resetDynamicsState() {
+        hasPrevSyncSample = false;
+        prevSyncElapsedMs = 0L;
+        prevPhaseDiff = 0f;
+        errorTrendCyclesPerSec = 0f;
+        prevTargetDurationMs = targetDurationMs;
+        periodTempoMsPerSec = 0f;
+        dampingGain = 0.35f;
     }
 
     public void stop() {
         isRunning = false;
         currentPhaseValue = 0f;
+        resetDynamicsState();
         if (clockAnimator != null) {
             clockAnimator.cancel();
             clockAnimator = null;
@@ -252,5 +298,13 @@ public class MasterClock_client {
             p += 1.0f;
         }
         return p >= 1.0f ? 0f : p;
+    }
+
+    private static float wrapSignedHalfFloat(float delta) {
+        float d = (delta + 0.5f) % 1.0f;
+        if (d < 0f) {
+            d += 1.0f;
+        }
+        return d - 0.5f;
     }
 }
