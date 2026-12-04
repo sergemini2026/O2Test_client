@@ -63,6 +63,17 @@ public class MainActivity_client extends AppCompatActivity {
     private static final double DRIFT_SMOOTHING_ALPHA = 0.25;
     private static final double MIN_DRIFT_DT_SEC = 0.02;
 
+    // Пороги двухэтапного перехода: подстройка по пакетам -> ведение от MasterClock_client с коррекцией
+    private static final float LOCK_PHASE_TOLERANCE = 0.015f;
+    private static final float REACQUIRE_PHASE_TOLERANCE = 0.12f;
+    private static final float PERIOD_SHIFT_REACQUIRE_SEC = 0.25f;
+    private static final int REQUIRED_LOCK_SAMPLES = 4;
+
+    private enum SyncStage {
+        PACKET_TRACKING,
+        MASTER_CLOCK_TRACKING
+    }
+
     private BreatheAnimationView_client breatheView;
     private MasterClock_client masterClockClient;
     private TextView tvStatusLine1;
@@ -89,6 +100,10 @@ public class MainActivity_client extends AppCompatActivity {
     private double smoothedDriftMsPerSec = 0.0;
     private String currentErrorFormatted = "--";
     private String currentDriftFormatted = "--";
+
+    // Состояние двухэтапного перехода на MasterClock_client
+    private SyncStage syncStage = SyncStage.PACKET_TRACKING;
+    private int lockedPacketCount = 0;
 
     private final Runnable discoverySenderRunnable = new Runnable() {
         @Override
@@ -117,6 +132,7 @@ public class MainActivity_client extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         buildUiLayout();
         initMasterClockClient();
+        resetSyncStageState();
         resetErrorAndDriftMetrics();
         refreshStatusLines();
         appendLog("[SYNC] Ожидание трансляции мастера на порту " + UDP_LISTEN_PORT);
@@ -130,11 +146,13 @@ public class MainActivity_client extends AppCompatActivity {
             if (!telemetryState.modulationActive) {
                 return;
             }
-            telemetryState.phase = phase;
-            if (breatheView != null) {
-                breatheView.updatePhaseExternal(phase);
+            if (syncStage == SyncStage.MASTER_CLOCK_TRACKING) {
+                telemetryState.phase = phase;
+                if (breatheView != null) {
+                    breatheView.updatePhaseExternal(phase);
+                }
+                refreshStatusLines();
             }
-            refreshStatusLines();
         });
         masterClockClient.setPhaseLeadOffset(CLIENT_PHASE_LEAD_OFFSET);
         masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
@@ -298,6 +316,11 @@ public class MainActivity_client extends AppCompatActivity {
         if (masterClockClient != null && masterClockClient.isRunning()) {
             masterClockClient.stop();
         }
+    }
+
+    private void resetSyncStageState() {
+        syncStage = SyncStage.PACKET_TRACKING;
+        lockedPacketCount = 0;
     }
 
     /**
@@ -594,6 +617,9 @@ public class MainActivity_client extends AppCompatActivity {
         }
 
         boolean wasStandby = !telemetryState.broadcastActive;
+        float prevPeriodSec = telemetryState.periodSec;
+        boolean periodShiftedSignificantly = Math.abs(periodSec - prevPeriodSec) >= PERIOD_SHIFT_REACQUIRE_SEC;
+
         telemetryState.sessionActive = true;
         telemetryState.broadcastActive = true;
         telemetryState.modulationActive = modulationActive;
@@ -625,23 +651,65 @@ public class MainActivity_client extends AppCompatActivity {
                 masterClockClient.setPhaseLeadOffset(CLIENT_PHASE_LEAD_OFFSET);
                 masterClockClient.setBaseDurationMs(durationMs);
                 if (!masterClockClient.isRunning()) {
-                    telemetryState.phase = phase;
-                    if (breatheView != null) {
-                        breatheView.updatePhaseExternal(phase);
-                    }
                     masterClockClient.start(phase);
-                } else {
-                    masterClockClient.adjustPhase(phase);
                 }
-            } else {
+            }
+
+            if (periodShiftedSignificantly) {
+                lockedPacketCount = 0;
+                syncStage = SyncStage.PACKET_TRACKING;
+            }
+
+            float clockPhase = (masterClockClient != null && masterClockClient.isRunning())
+                    ? wrapPhase01(masterClockClient.getCurrentPhaseValue())
+                    : wrapPhase01(telemetryState.phase);
+            float absDiffCycles = Math.abs(wrapSignedHalfFloat(phase - clockPhase));
+
+            if (syncStage == SyncStage.PACKET_TRACKING) {
+                // Этап 1: ведение по пакетам мастера с подстройкой MasterClock_client
                 telemetryState.phase = phase;
                 if (breatheView != null) {
                     breatheView.updatePhaseExternal(phase);
                 }
+                if (masterClockClient != null) {
+                    masterClockClient.adjustPhase(phase);
+                }
+
+                if (absDiffCycles <= LOCK_PHASE_TOLERANCE) {
+                    lockedPacketCount++;
+                    if (lockedPacketCount >= REQUIRED_LOCK_SAMPLES) {
+                        syncStage = SyncStage.MASTER_CLOCK_TRACKING;
+                    }
+                } else {
+                    lockedPacketCount = 0;
+                }
+            } else {
+                // Этап 2: ведение от MasterClock_client с жёстко демпфированной коррекцией по пакетам
+                if (absDiffCycles > REACQUIRE_PHASE_TOLERANCE) {
+                    lockedPacketCount = 0;
+                    syncStage = SyncStage.PACKET_TRACKING;
+                    telemetryState.phase = phase;
+                    if (breatheView != null) {
+                        breatheView.updatePhaseExternal(phase);
+                    }
+                    if (masterClockClient != null) {
+                        masterClockClient.adjustPhase(phase);
+                    }
+                } else {
+                    if (masterClockClient != null && absDiffCycles > LOCK_PHASE_TOLERANCE) {
+                        masterClockClient.adjustPhase(phase);
+                    }
+                    telemetryState.phase = clockPhase;
+                    if (breatheView != null) {
+                        breatheView.updatePhaseExternal(clockPhase);
+                    }
+                }
             }
+
             updateErrorAndDrift(nowElapsedMs, masterElapsedMs, phase, periodSec);
         } else {
             stopClockSafely();
+            resetSyncStageState();
             telemetryState.phase = 0f;
             if (breatheView != null) {
                 breatheView.stopMonitoring();
@@ -715,6 +783,7 @@ public class MainActivity_client extends AppCompatActivity {
 
     private void enterStandbyMode(boolean preserveMetrics, String logMessage) {
         stopClockSafely();
+        resetSyncStageState();
         telemetryState.sessionActive = false;
         telemetryState.broadcastActive = false;
         telemetryState.modulationActive = false;
@@ -822,6 +891,14 @@ public class MainActivity_client extends AppCompatActivity {
             p += 1.0f;
         }
         return p;
+    }
+
+    private static float wrapSignedHalfFloat(float delta) {
+        float d = (delta + 0.5f) % 1.0f;
+        if (d < 0f) {
+            d += 1.0f;
+        }
+        return d - 0.5f;
     }
 
     private static double wrapSignedHalf(double delta) {
