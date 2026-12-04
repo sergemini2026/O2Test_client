@@ -41,13 +41,10 @@ public class MainActivity_client extends AppCompatActivity {
     private static final int STATUS_BG_COLOR = 0xFF262B35;
     private static final int LOG_BG_COLOR = 0xFF181C23;
 
-    // Высота нижнего блока лога под ~2 строки текста (11sp) с вертикальными отступами
-    private static final int LOG_TWO_LINES_HEIGHT_DP = 42;
-
     // Стандартный период цикла вдох/выдох по умолчанию: 12 с (~0.0833 Гц), соотношение 1/1 (50/50)
     private static final long DEFAULT_CYCLE_DURATION_MS = 12_000L;
     private static final String DEFAULT_BREATH_RATIO = "1/1";
-    private static final float MASTER_PHASE_LEAD_OFFSET = 0.30f;
+    private static final float CLIENT_PHASE_LEAD_OFFSET = 0.0f;
 
     // Параметры UDP-синхронизации, обнаружения мастера и контроля таймаута при активной трансляции
     private static final int UDP_LISTEN_PORT = 45678;
@@ -58,6 +55,20 @@ public class MainActivity_client extends AppCompatActivity {
     private static final long DISCOVERY_INTERVAL_MS = 1500L;
     private static final long PACKET_LOSS_TIMEOUT_MS = 2500L;
     private static final long WATCHDOG_CHECK_INTERVAL_MS = 500L;
+
+    // Коэффициент сглаживания тренда ошибки (мс/с)
+    private static final double DRIFT_SMOOTHING_ALPHA = 0.25;
+    private static final double MIN_DRIFT_DT_SEC = 0.02;
+
+    // Порог разницы фаз и число подряд согласованных пакетов для перехода на внутренние часы + коррекцию
+    private static final float LOCK_PHASE_TOLERANCE = 0.015f;
+    private static final int REQUIRED_LOCK_SAMPLES = 4;
+
+    private enum SyncStage {
+        START_ON_SYNC,
+        PULLING_TO_CLOCK,
+        INTERNAL_CLOCK_WITH_CORRECTION
+    }
 
     private BreatheAnimationView_client breatheView;
     private MasterClock_client masterClockClient;
@@ -76,6 +87,19 @@ public class MainActivity_client extends AppCompatActivity {
     private final AtomicBoolean screenActive = new AtomicBoolean(false);
     private Thread udpReceiverThread;
     private DatagramSocket udpSocket;
+
+    // Состояние расчёта мгновенной ошибки (errorSec) и тренда (drift, мс/с)
+    private boolean hasPrevErrorSample = false;
+    private double prevErrorSec = 0.0;
+    private long prevErrorElapsedMs = 0L;
+    private boolean hasSmoothedDrift = false;
+    private double smoothedDriftMsPerSec = 0.0;
+    private String currentErrorFormatted = "--";
+    private String currentDriftFormatted = "--";
+
+    // Состояние поэтапного перехода: старт на синхронизации -> подтягивание -> внутренние часы + коррекция
+    private SyncStage syncStage = SyncStage.START_ON_SYNC;
+    private int withinToleranceCount = 0;
 
     private final Runnable discoverySenderRunnable = new Runnable() {
         @Override
@@ -104,6 +128,8 @@ public class MainActivity_client extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         buildUiLayout();
         initMasterClockClient();
+        resetErrorAndDriftMetrics();
+        resetSyncStageState();
         refreshStatusLines();
         appendLog("[SYNC] Ожидание трансляции мастера на порту " + UDP_LISTEN_PORT);
     }
@@ -113,13 +139,19 @@ public class MainActivity_client extends AppCompatActivity {
             if (!screenActive.get()) {
                 return;
             }
-            telemetryState.phase = phase;
-            if (breatheView != null) {
-                breatheView.updatePhaseExternal(phase);
+            if (!telemetryState.modulationActive) {
+                return;
             }
-            refreshStatusLines();
+            // На этапе внутренних часов (и после захвата) MasterClock_client ведёт фазу пейсера непрерывно
+            if (syncStage == SyncStage.INTERNAL_CLOCK_WITH_CORRECTION || syncStage == SyncStage.PULLING_TO_CLOCK) {
+                telemetryState.phase = phase;
+                if (breatheView != null) {
+                    breatheView.updatePhaseExternal(phase);
+                }
+                refreshStatusLines();
+            }
         });
-        masterClockClient.setPhaseLeadOffset(MASTER_PHASE_LEAD_OFFSET);
+        masterClockClient.setPhaseLeadOffset(CLIENT_PHASE_LEAD_OFFSET);
         masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
     }
 
@@ -182,9 +214,9 @@ public class MainActivity_client extends AppCompatActivity {
         pacerContainer.addView(breatheView);
         rootLayout.addView(pacerContainer);
 
-        // 3. Нижний блок — компактный прокручиваемый лог (~2 строки)
+        // 3. Нижний блок — компактный прокручиваемый лог
         logScrollView = new ScrollView(this);
-        int logHeightPx = Math.round(LOG_TWO_LINES_HEIGHT_DP * density);
+        int logHeightPx = Math.round(115 * density);
         LinearLayout.LayoutParams logScrollParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 logHeightPx
@@ -238,7 +270,7 @@ public class MainActivity_client extends AppCompatActivity {
             }
         }
         if (masterClockClient != null) {
-            masterClockClient.setPhaseLeadOffset(MASTER_PHASE_LEAD_OFFSET);
+            masterClockClient.setPhaseLeadOffset(CLIENT_PHASE_LEAD_OFFSET);
             masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
             if (!telemetryState.modulationActive && masterClockClient.isRunning()) {
                 masterClockClient.stop();
@@ -281,6 +313,11 @@ public class MainActivity_client extends AppCompatActivity {
         if (masterClockClient != null && masterClockClient.isRunning()) {
             masterClockClient.stop();
         }
+    }
+
+    private void resetSyncStageState() {
+        syncStage = SyncStage.START_ON_SYNC;
+        withinToleranceCount = 0;
     }
 
     /**
@@ -483,6 +520,8 @@ public class MainActivity_client extends AppCompatActivity {
                     ? (float) rawPeriod
                     : telemetryState.periodSec;
 
+            final long masterElapsedMs = json.optLong("masterElapsedMs", -1L);
+
             String modeCandidate = json.optString("modeName", "");
             if (modeCandidate.isEmpty()) {
                 modeCandidate = json.optString("workoutMode", telemetryState.modeName);
@@ -513,6 +552,7 @@ public class MainActivity_client extends AppCompatActivity {
 
             mainHandler.post(() -> applyTelemetryUpdate(
                     nowElapsedMs,
+                    masterElapsedMs,
                     broadcastActive,
                     modulationActive,
                     normalizedPhase,
@@ -551,6 +591,7 @@ public class MainActivity_client extends AppCompatActivity {
 
     private void applyTelemetryUpdate(
             long nowElapsedMs,
+            long masterElapsedMs,
             boolean broadcastActive,
             boolean modulationActive,
             float phase,
@@ -573,6 +614,8 @@ public class MainActivity_client extends AppCompatActivity {
         }
 
         boolean wasStandby = !telemetryState.broadcastActive;
+        boolean periodChanged = Math.abs(periodSec - telemetryState.periodSec) > 1e-4f;
+
         telemetryState.sessionActive = true;
         telemetryState.broadcastActive = true;
         telemetryState.modulationActive = modulationActive;
@@ -601,32 +644,133 @@ public class MainActivity_client extends AppCompatActivity {
         if (modulationActive) {
             long durationMs = Math.round(periodSec * 1000L);
             if (masterClockClient != null) {
-                masterClockClient.setPhaseLeadOffset(MASTER_PHASE_LEAD_OFFSET);
+                masterClockClient.setPhaseLeadOffset(CLIENT_PHASE_LEAD_OFFSET);
                 masterClockClient.setBaseDurationMs(durationMs);
-                if (!masterClockClient.isRunning()) {
-                    telemetryState.phase = phase;
-                    if (breatheView != null) {
-                        breatheView.updatePhaseExternal(phase);
-                    }
-                    masterClockClient.start(phase);
-                } else {
-                    masterClockClient.adjustPhase(phase);
-                }
-            } else {
+            }
+
+            if (syncStage == SyncStage.START_ON_SYNC || (masterClockClient != null && !masterClockClient.isRunning())) {
+                // 1. Старт на сигналах синхронизации + запуск MasterClock_client от принятой фазы
                 telemetryState.phase = phase;
                 if (breatheView != null) {
                     breatheView.updatePhaseExternal(phase);
                 }
+                if (masterClockClient != null) {
+                    masterClockClient.start(phase);
+                }
+                syncStage = SyncStage.PULLING_TO_CLOCK;
+                withinToleranceCount = 0;
+            } else {
+                // 2. Обсчёт разницы сдвига фаз между сигналом синхронизации и MasterClock_client
+                float clockPhase = (masterClockClient != null && masterClockClient.isRunning())
+                        ? wrapPhase01(masterClockClient.getCurrentPhaseValue())
+                        : wrapPhase01(telemetryState.phase);
+                double diffCycles = wrapSignedHalf(phase - clockPhase);
+                float absDiffCycles = (float) Math.abs(diffCycles);
+
+                if (periodChanged && masterClockClient != null) {
+                    masterClockClient.setPhaseDirect(phase);
+                    telemetryState.phase = phase;
+                    if (breatheView != null) {
+                        breatheView.updatePhaseExternal(phase);
+                    }
+                    withinToleranceCount = 0;
+                    syncStage = SyncStage.PULLING_TO_CLOCK;
+                } else if (syncStage == SyncStage.PULLING_TO_CLOCK) {
+                    // Подтягивание к фазе синхронизации с минимальными порогами первого этапа
+                    if (masterClockClient != null) {
+                        masterClockClient.adjustPhase(phase);
+                        telemetryState.phase = wrapPhase01(masterClockClient.getCurrentPhaseValue());
+                    } else {
+                        telemetryState.phase = phase;
+                    }
+                    if (breatheView != null) {
+                        breatheView.updatePhaseExternal(telemetryState.phase);
+                    }
+
+                    if (absDiffCycles <= LOCK_PHASE_TOLERANCE) {
+                        withinToleranceCount++;
+                        if (withinToleranceCount >= REQUIRED_LOCK_SAMPLES) {
+                            syncStage = SyncStage.INTERNAL_CLOCK_WITH_CORRECTION;
+                        }
+                    } else {
+                        withinToleranceCount = 0;
+                    }
+                } else {
+                    // 3. Внутренние часы ведут фазу; входящая синхронизация работает только для коррекции
+                    if (masterClockClient != null) {
+                        if (absDiffCycles > LOCK_PHASE_TOLERANCE) {
+                            masterClockClient.adjustPhase(phase);
+                            withinToleranceCount = 0;
+                        }
+                        telemetryState.phase = wrapPhase01(masterClockClient.getCurrentPhaseValue());
+                    } else {
+                        telemetryState.phase = phase;
+                    }
+                    if (breatheView != null) {
+                        breatheView.updatePhaseExternal(telemetryState.phase);
+                    }
+                }
             }
+
+            updateErrorAndDrift(nowElapsedMs, masterElapsedMs, phase, periodSec);
         } else {
             stopClockSafely();
+            resetSyncStageState();
             telemetryState.phase = 0f;
             if (breatheView != null) {
                 breatheView.stopMonitoring();
             }
+            resetErrorAndDriftMetrics();
         }
 
         refreshStatusLines();
+    }
+
+    private void updateErrorAndDrift(long nowElapsedMs, long masterElapsedMs, float receivedPhase, float periodSec) {
+        if (periodSec <= 0.05f) {
+            resetErrorAndDriftMetrics();
+            return;
+        }
+
+        double ageSec = 0.0;
+        if (masterElapsedMs > 0L && nowElapsedMs >= masterElapsedMs) {
+            ageSec = Math.min((nowElapsedMs - masterElapsedMs) / 1000.0, 10.0);
+        }
+
+        double expectedMasterPhase = wrapPhase01((float) (receivedPhase + ageSec / periodSec));
+        // На клиенте фаза ведомая относительно опорной фазы мастера; кратчайшая циклическая разность [-0.5 .. +0.5]
+        double diffCycles = wrapSignedHalf(telemetryState.phase - expectedMasterPhase);
+        double errorSec = diffCycles * periodSec;
+
+        if (hasPrevErrorSample && nowElapsedMs > prevErrorElapsedMs) {
+            double dtSec = (nowElapsedMs - prevErrorElapsedMs) / 1000.0;
+            if (dtSec >= MIN_DRIFT_DT_SEC && dtSec <= 5.0) {
+                double instantDriftMsPerSec = ((errorSec - prevErrorSec) / dtSec) * 1000.0;
+                if (!hasSmoothedDrift) {
+                    smoothedDriftMsPerSec = instantDriftMsPerSec;
+                    hasSmoothedDrift = true;
+                } else {
+                    smoothedDriftMsPerSec = DRIFT_SMOOTHING_ALPHA * instantDriftMsPerSec
+                            + (1.0 - DRIFT_SMOOTHING_ALPHA) * smoothedDriftMsPerSec;
+                }
+                currentDriftFormatted = formatSignedOneDecimal(smoothedDriftMsPerSec) + "ms/s";
+            }
+        }
+
+        prevErrorSec = errorSec;
+        prevErrorElapsedMs = nowElapsedMs;
+        hasPrevErrorSample = true;
+        currentErrorFormatted = formatSignedTwoDecimals(errorSec) + "s";
+    }
+
+    private void resetErrorAndDriftMetrics() {
+        hasPrevErrorSample = false;
+        prevErrorSec = 0.0;
+        prevErrorElapsedMs = 0L;
+        hasSmoothedDrift = false;
+        smoothedDriftMsPerSec = 0.0;
+        currentErrorFormatted = "--";
+        currentDriftFormatted = "--";
     }
 
     private void checkPacketTimeout() {
@@ -645,6 +789,7 @@ public class MainActivity_client extends AppCompatActivity {
 
     private void enterStandbyMode(boolean preserveMetrics, String logMessage) {
         stopClockSafely();
+        resetSyncStageState();
         telemetryState.sessionActive = false;
         telemetryState.broadcastActive = false;
         telemetryState.modulationActive = false;
@@ -661,6 +806,8 @@ public class MainActivity_client extends AppCompatActivity {
             telemetryState.ia = null;
             telemetryState.psti = null;
         }
+
+        resetErrorAndDriftMetrics();
 
         if (breatheView != null) {
             breatheView.stopMonitoring();
@@ -704,8 +851,10 @@ public class MainActivity_client extends AppCompatActivity {
         float phaseToShow = telemetryState.modulationActive ? wrapPhase01(telemetryState.phase) : 0f;
         tvStatusLine3.setText(String.format(
                 Locale.US,
-                "phase: %.2f",
-                phaseToShow
+                "phase: %.2f | err: %s | drift: %s",
+                phaseToShow,
+                currentErrorFormatted,
+                currentDriftFormatted
         ));
     }
 
@@ -714,6 +863,20 @@ public class MainActivity_client extends AppCompatActivity {
             return "--";
         }
         return String.format(Locale.US, pattern, val) + suffix;
+    }
+
+    private static String formatSignedTwoDecimals(double value) {
+        if (Math.abs(value) < 0.005) {
+            return "0.00";
+        }
+        return String.format(Locale.US, "%+.2f", value);
+    }
+
+    private static String formatSignedOneDecimal(double value) {
+        if (Math.abs(value) < 0.05) {
+            return "0.0";
+        }
+        return String.format(Locale.US, "%+.1f", value);
     }
 
     private void appendLog(String message) {
@@ -734,6 +897,14 @@ public class MainActivity_client extends AppCompatActivity {
             p += 1.0f;
         }
         return p;
+    }
+
+    private static double wrapSignedHalf(double delta) {
+        double d = (delta + 0.5) % 1.0;
+        if (d < 0.0) {
+            d += 1.0;
+        }
+        return d - 0.5;
     }
 
     private static String normalizeRatio(String ratio) {
