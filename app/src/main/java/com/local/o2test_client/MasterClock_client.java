@@ -9,19 +9,21 @@ public class MasterClock_client {
     private static final long MAX_DURATION_MS = 18000L;
     private static final float MIN_PHASE_LEAD_OFFSET = -0.45f;
     private static final float MAX_PHASE_LEAD_OFFSET = 0.45f;
-    private static final float DEFAULT_PHASE_LEAD_OFFSET = 0.30f;
+    private static final float DEFAULT_PHASE_LEAD_OFFSET = 0.0f;
 
-    // Допуск циклического рассогласования фазы [0..0.5], ниже которого перезапуск ValueAnimator не требуется
-    private static final float DEFAULT_CORRECTION_DEADBAND = 0.025f;
+    // Минимальный допуск рассогласования фазы [0..0.5] для первого этапа (быстрое попадание в фазу)
     private static final float MIN_CORRECTION_DEADBAND = 0.005f;
-    private static final long MAX_PERIOD_STEP_MS = 250L;
+    private static final float DEFAULT_CORRECTION_DEADBAND = 0.005f;
+    // Порог крупного рассогласования для мгновенного захвата фазы на первом этапе
+    private static final float SNAP_THRESHOLD = 0.08f;
+    private static final long MAX_PERIOD_STEP_MS = 500L;
 
     private ValueAnimator clockAnimator;
     private boolean isRunning = false;
     private MasterClockListener listener;
     private float currentPhaseValue = 0f;
 
-    // Упреждение фазы синхронизировано с мастером (+0.30f цикла)
+    // Упреждение на клиенте отключено (0.0f)
     private float phaseLeadOffset = DEFAULT_PHASE_LEAD_OFFSET;
 
     // Базовая длительность текущего цикла и целевая длительность (мс), задаваемая из periodSec * 1000L
@@ -69,9 +71,14 @@ public class MasterClock_client {
     }
 
     public void setBaseDurationMs(long durationMs) {
-        this.targetDurationMs = Math.max(MIN_DURATION_MS, Math.min(MAX_DURATION_MS, durationMs));
+        long clamped = Math.max(MIN_DURATION_MS, Math.min(MAX_DURATION_MS, durationMs));
+        this.targetDurationMs = clamped;
         if (!isRunning || clockAnimator == null || !clockAnimator.isRunning()) {
-            this.baseDurationMs = this.targetDurationMs;
+            this.baseDurationMs = clamped;
+        } else if (this.baseDurationMs != clamped) {
+            this.baseDurationMs = clamped;
+            float currentAnimatedValue = getCurrentAnimatedPhase();
+            createAndStartAnimator(currentAnimatedValue, this.baseDurationMs);
         }
     }
 
@@ -85,6 +92,7 @@ public class MasterClock_client {
 
     public void start(float initialPhase) {
         if (isRunning) {
+            setPhaseDirect(initialPhase);
             return;
         }
         isRunning = true;
@@ -94,6 +102,27 @@ public class MasterClock_client {
         baseDurationMs = targetDurationMs;
 
         createAndStartAnimator(normalizedPhase, baseDurationMs);
+        if (listener != null) {
+            listener.onTick(currentPhaseValue);
+        }
+    }
+
+    /**
+     * Прямая установка фазы с перезапуском цикла от указанной точки без задержки.
+     */
+    public void setPhaseDirect(float phase) {
+        if (Float.isNaN(phase) || Float.isInfinite(phase)) {
+            return;
+        }
+        float normalizedPhase = wrapPhase01(phase);
+        currentPhaseValue = normalizedPhase;
+        if (!isRunning) {
+            return;
+        }
+        createAndStartAnimator(normalizedPhase, baseDurationMs);
+        if (listener != null) {
+            listener.onTick(currentPhaseValue);
+        }
     }
 
     private void createAndStartAnimator(float startPhase, long durationMs) {
@@ -120,7 +149,7 @@ public class MasterClock_client {
             float val = (Float) rawValue;
             currentPhaseValue = wrapPhase01(val);
 
-            // Плавное приближение baseDurationMs к targetDurationMs на границах цикла без резких рывков
+            // Плавное сближение baseDurationMs с targetDurationMs на границах цикла без ошибок float -> long
             if (baseDurationMs != targetDurationMs && (currentPhaseValue < 0.05f || currentPhaseValue > 0.95f)) {
                 long diff = targetDurationMs - baseDurationMs;
                 long absStep = Math.min(Math.abs(diff), MAX_PERIOD_STEP_MS);
@@ -137,15 +166,14 @@ public class MasterClock_client {
     }
 
     /**
-     * Мягкая фазовая автокоррекция с допуском по умолчанию (0.025f) без частых перезапусков аниматора.
+     * Подстройка фазы с минимальным допуском (0.005f) и быстрым захватом при крупном расхождении.
      */
     public void adjustPhase(float targetPhase) {
         adjustPhaseIfNeeded(targetPhase, DEFAULT_CORRECTION_DEADBAND);
     }
 
     /**
-     * Сверхмягкая фазовая автокоррекция с учётом упреждения фазы и порога допуска:
-     * перезапускает аниматор с плавно скорректированной длительностью только при выходе за deadband.
+     * Коррекция фазы с учётом порога допуска и быстрого попадания в фазу на первом этапе.
      */
     public void adjustPhaseIfNeeded(float targetPhase, float deadband) {
         if (!isRunning || clockAnimator == null || !clockAnimator.isRunning()) {
@@ -164,22 +192,38 @@ public class MasterClock_client {
         }
 
         float safeDeadband = Math.max(MIN_CORRECTION_DEADBAND, deadband);
-        if (Math.abs(diff) <= safeDeadband) {
+        float absDiff = Math.abs(diff);
+        if (absDiff <= safeDeadband) {
             return;
         }
 
-        long adjustedDuration = (long) (baseDurationMs * (1.0f - (diff * 0.4f)));
-        long minLimit = (long) (baseDurationMs * 0.85f);
-        long maxLimit = (long) (baseDurationMs * 1.15f);
+        // На первом этапе при заметном расхождении захватываем фазу напрямую, чтобы быстро встать в такт
+        if (absDiff >= SNAP_THRESHOLD) {
+            setPhaseDirect(normTarget);
+            return;
+        }
+
+        long adjustedDuration = (long) (baseDurationMs * (1.0f - (diff * 0.7f)));
+        long minLimit = (long) (baseDurationMs * 0.70f);
+        long maxLimit = (long) (baseDurationMs * 1.30f);
         if (adjustedDuration < minLimit) {
             adjustedDuration = minLimit;
         } else if (adjustedDuration > maxLimit) {
             adjustedDuration = maxLimit;
         }
 
-        Object rawAnimated = clockAnimator.getAnimatedValue();
-        float currentAnimatedValue = (rawAnimated instanceof Float) ? (Float) rawAnimated : currentPhaseValue;
+        float currentAnimatedValue = getCurrentAnimatedPhase();
         createAndStartAnimator(currentAnimatedValue, adjustedDuration);
+    }
+
+    private float getCurrentAnimatedPhase() {
+        if (clockAnimator != null) {
+            Object rawAnimated = clockAnimator.getAnimatedValue();
+            if (rawAnimated instanceof Float) {
+                return wrapPhase01((Float) rawAnimated);
+            }
+        }
+        return currentPhaseValue;
     }
 
     public void stop() {
