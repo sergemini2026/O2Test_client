@@ -9,6 +9,7 @@ public class MasterClock_client {
     private static final long MAX_DURATION_MS = 18000L;
     private static final float MIN_PHASE_LEAD_OFFSET = -0.45f;
     private static final float MAX_PHASE_LEAD_OFFSET = 0.45f;
+    private static final float DEFAULT_PHASE_LEAD_OFFSET = 0.30f;
 
     // Допуск циклического рассогласования фазы [0..0.5], ниже которого перезапуск ValueAnimator не требуется
     private static final float DEFAULT_CORRECTION_DEADBAND = 0.025f;
@@ -20,8 +21,8 @@ public class MasterClock_client {
     private MasterClockListener listener;
     private float currentPhaseValue = 0f;
 
-    // На клиенте упреждение по умолчанию равно 0f: принятая от мастера фаза относится к текущему положению цикла
-    private float phaseLeadOffset = 0.0f;
+    // Упреждение фазы синхронизировано с мастером (+0.30f цикла)
+    private float phaseLeadOffset = DEFAULT_PHASE_LEAD_OFFSET;
 
     // Базовая длительность текущего цикла и целевая длительность (мс), задаваемая из periodSec * 1000L
     private long baseDurationMs = DEFAULT_DURATION_MS;
