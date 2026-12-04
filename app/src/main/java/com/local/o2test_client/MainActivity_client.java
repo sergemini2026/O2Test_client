@@ -47,6 +47,7 @@ public class MainActivity_client extends AppCompatActivity {
     // Стандартный период цикла вдох/выдох по умолчанию: 12 с (~0.0833 Гц), соотношение 1/1 (50/50)
     private static final long DEFAULT_CYCLE_DURATION_MS = 12_000L;
     private static final String DEFAULT_BREATH_RATIO = "1/1";
+    private static final float MASTER_PHASE_LEAD_OFFSET = 0.30f;
 
     // Параметры UDP-синхронизации, обнаружения мастера и контроля таймаута при активной трансляции
     private static final int UDP_LISTEN_PORT = 45678;
@@ -57,10 +58,6 @@ public class MainActivity_client extends AppCompatActivity {
     private static final long DISCOVERY_INTERVAL_MS = 1500L;
     private static final long PACKET_LOSS_TIMEOUT_MS = 2500L;
     private static final long WATCHDOG_CHECK_INTERVAL_MS = 500L;
-
-    // Коэффициент сглаживания тренда ошибки (мс/с)
-    private static final double DRIFT_SMOOTHING_ALPHA = 0.25;
-    private static final double MIN_DRIFT_DT_SEC = 0.02;
 
     private BreatheAnimationView_client breatheView;
     private MasterClock_client masterClockClient;
@@ -79,15 +76,6 @@ public class MainActivity_client extends AppCompatActivity {
     private final AtomicBoolean screenActive = new AtomicBoolean(false);
     private Thread udpReceiverThread;
     private DatagramSocket udpSocket;
-
-    // Состояние расчёта мгновенной ошибки (errorSec) и тренда (drift, мс/с)
-    private boolean hasPrevErrorSample = false;
-    private double prevErrorSec = 0.0;
-    private long prevErrorElapsedMs = 0L;
-    private boolean hasSmoothedDrift = false;
-    private double smoothedDriftMsPerSec = 0.0;
-    private String currentErrorFormatted = "--";
-    private String currentDriftFormatted = "--";
 
     private final Runnable discoverySenderRunnable = new Runnable() {
         @Override
@@ -116,7 +104,6 @@ public class MainActivity_client extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         buildUiLayout();
         initMasterClockClient();
-        resetErrorAndDriftMetrics();
         refreshStatusLines();
         appendLog("[SYNC] Ожидание трансляции мастера на порту " + UDP_LISTEN_PORT);
     }
@@ -132,7 +119,7 @@ public class MainActivity_client extends AppCompatActivity {
             }
             refreshStatusLines();
         });
-        masterClockClient.setPhaseLeadOffset(0.0f);
+        masterClockClient.setPhaseLeadOffset(MASTER_PHASE_LEAD_OFFSET);
         masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
     }
 
@@ -251,7 +238,7 @@ public class MainActivity_client extends AppCompatActivity {
             }
         }
         if (masterClockClient != null) {
-            masterClockClient.setPhaseLeadOffset(0.0f);
+            masterClockClient.setPhaseLeadOffset(MASTER_PHASE_LEAD_OFFSET);
             masterClockClient.setBaseDurationMs(Math.round(telemetryState.periodSec * 1000L));
             if (!telemetryState.modulationActive && masterClockClient.isRunning()) {
                 masterClockClient.stop();
@@ -496,8 +483,6 @@ public class MainActivity_client extends AppCompatActivity {
                     ? (float) rawPeriod
                     : telemetryState.periodSec;
 
-            final long masterElapsedMs = json.optLong("masterElapsedMs", -1L);
-
             String modeCandidate = json.optString("modeName", "");
             if (modeCandidate.isEmpty()) {
                 modeCandidate = json.optString("workoutMode", telemetryState.modeName);
@@ -528,7 +513,6 @@ public class MainActivity_client extends AppCompatActivity {
 
             mainHandler.post(() -> applyTelemetryUpdate(
                     nowElapsedMs,
-                    masterElapsedMs,
                     broadcastActive,
                     modulationActive,
                     normalizedPhase,
@@ -567,7 +551,6 @@ public class MainActivity_client extends AppCompatActivity {
 
     private void applyTelemetryUpdate(
             long nowElapsedMs,
-            long masterElapsedMs,
             boolean broadcastActive,
             boolean modulationActive,
             float phase,
@@ -618,6 +601,7 @@ public class MainActivity_client extends AppCompatActivity {
         if (modulationActive) {
             long durationMs = Math.round(periodSec * 1000L);
             if (masterClockClient != null) {
+                masterClockClient.setPhaseLeadOffset(MASTER_PHASE_LEAD_OFFSET);
                 masterClockClient.setBaseDurationMs(durationMs);
                 if (!masterClockClient.isRunning()) {
                     telemetryState.phase = phase;
@@ -634,64 +618,15 @@ public class MainActivity_client extends AppCompatActivity {
                     breatheView.updatePhaseExternal(phase);
                 }
             }
-            updateErrorAndDrift(nowElapsedMs, masterElapsedMs, phase, periodSec);
         } else {
             stopClockSafely();
             telemetryState.phase = 0f;
             if (breatheView != null) {
                 breatheView.stopMonitoring();
             }
-            resetErrorAndDriftMetrics();
         }
 
         refreshStatusLines();
-    }
-
-    private void updateErrorAndDrift(long nowElapsedMs, long masterElapsedMs, float receivedPhase, float periodSec) {
-        if (periodSec <= 0.05f) {
-            resetErrorAndDriftMetrics();
-            return;
-        }
-
-        double ageSec = 0.0;
-        if (masterElapsedMs > 0L && nowElapsedMs >= masterElapsedMs) {
-            ageSec = Math.min((nowElapsedMs - masterElapsedMs) / 1000.0, 10.0);
-        }
-
-        double expectedMasterPhase = wrapPhase01((float) (receivedPhase + ageSec / periodSec));
-        // На клиенте фаза ведомая относительно опорной фазы мастера; кратчайшая циклическая разность [-0.5 .. +0.5]
-        double diffCycles = wrapSignedHalf(telemetryState.phase - expectedMasterPhase);
-        double errorSec = diffCycles * periodSec;
-
-        if (hasPrevErrorSample && nowElapsedMs > prevErrorElapsedMs) {
-            double dtSec = (nowElapsedMs - prevErrorElapsedMs) / 1000.0;
-            if (dtSec >= MIN_DRIFT_DT_SEC && dtSec <= 5.0) {
-                double instantDriftMsPerSec = ((errorSec - prevErrorSec) / dtSec) * 1000.0;
-                if (!hasSmoothedDrift) {
-                    smoothedDriftMsPerSec = instantDriftMsPerSec;
-                    hasSmoothedDrift = true;
-                } else {
-                    smoothedDriftMsPerSec = DRIFT_SMOOTHING_ALPHA * instantDriftMsPerSec
-                            + (1.0 - DRIFT_SMOOTHING_ALPHA) * smoothedDriftMsPerSec;
-                }
-                currentDriftFormatted = formatSignedOneDecimal(smoothedDriftMsPerSec) + "ms/s";
-            }
-        }
-
-        prevErrorSec = errorSec;
-        prevErrorElapsedMs = nowElapsedMs;
-        hasPrevErrorSample = true;
-        currentErrorFormatted = formatSignedTwoDecimals(errorSec) + "s";
-    }
-
-    private void resetErrorAndDriftMetrics() {
-        hasPrevErrorSample = false;
-        prevErrorSec = 0.0;
-        prevErrorElapsedMs = 0L;
-        hasSmoothedDrift = false;
-        smoothedDriftMsPerSec = 0.0;
-        currentErrorFormatted = "--";
-        currentDriftFormatted = "--";
     }
 
     private void checkPacketTimeout() {
@@ -726,8 +661,6 @@ public class MainActivity_client extends AppCompatActivity {
             telemetryState.ia = null;
             telemetryState.psti = null;
         }
-
-        resetErrorAndDriftMetrics();
 
         if (breatheView != null) {
             breatheView.stopMonitoring();
@@ -771,10 +704,8 @@ public class MainActivity_client extends AppCompatActivity {
         float phaseToShow = telemetryState.modulationActive ? wrapPhase01(telemetryState.phase) : 0f;
         tvStatusLine3.setText(String.format(
                 Locale.US,
-                "phase: %.2f | err: %s | drift: %s",
-                phaseToShow,
-                currentErrorFormatted,
-                currentDriftFormatted
+                "phase: %.2f",
+                phaseToShow
         ));
     }
 
@@ -783,20 +714,6 @@ public class MainActivity_client extends AppCompatActivity {
             return "--";
         }
         return String.format(Locale.US, pattern, val) + suffix;
-    }
-
-    private static String formatSignedTwoDecimals(double value) {
-        if (Math.abs(value) < 0.005) {
-            return "0.00";
-        }
-        return String.format(Locale.US, "%+.2f", value);
-    }
-
-    private static String formatSignedOneDecimal(double value) {
-        if (Math.abs(value) < 0.05) {
-            return "0.0";
-        }
-        return String.format(Locale.US, "%+.1f", value);
     }
 
     private void appendLog(String message) {
@@ -817,14 +734,6 @@ public class MainActivity_client extends AppCompatActivity {
             p += 1.0f;
         }
         return p;
-    }
-
-    private static double wrapSignedHalf(double delta) {
-        double d = (delta + 0.5) % 1.0;
-        if (d < 0.0) {
-            d += 1.0;
-        }
-        return d - 0.5;
     }
 
     private static String normalizeRatio(String ratio) {
