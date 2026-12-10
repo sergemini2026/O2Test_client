@@ -67,6 +67,7 @@ public class MainActivity_client extends AppCompatActivity {
     private TextView tvStatusLine1;
     private TextView tvStatusLine2;
     private TextView tvStatusLine3;
+    private TextView tvStatusLine4;
     private ScrollView logScrollView;
     private TextView tvLog;
 
@@ -88,6 +89,10 @@ public class MainActivity_client extends AppCompatActivity {
     private double smoothedDriftMsPerSec = 0.0;
     private String currentErrorFormatted = "--";
     private String currentDriftFormatted = "--";
+
+    // Хранит последнее ratio ("1/1" или "1/2") в рамках текущей активной трансляции;
+    // сбрасывается при уходе в режим ожидания или по таймауту для предотвращения ложных записей
+    private String lastLoggedBreathRatio = null;
 
     private final Runnable discoverySenderRunnable = new Runnable() {
         @Override
@@ -134,7 +139,7 @@ public class MainActivity_client extends AppCompatActivity {
         int padV = Math.round(8 * density);
         rootLayout.setPadding(padH, padV, padH, padV);
 
-        // 1. Верхний 3-строчный статусный блок
+        // 1. Верхний 4-строчный статусный блок
         LinearLayout statusContainer = new LinearLayout(this);
         statusContainer.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
@@ -149,10 +154,12 @@ public class MainActivity_client extends AppCompatActivity {
         tvStatusLine1 = createStatusLineView(density);
         tvStatusLine2 = createStatusLineView(density);
         tvStatusLine3 = createStatusLineView(density);
+        tvStatusLine4 = createStatusLineView(density);
 
         statusContainer.addView(tvStatusLine1);
         statusContainer.addView(tvStatusLine2);
         statusContainer.addView(tvStatusLine3);
+        statusContainer.addView(tvStatusLine4);
         rootLayout.addView(statusContainer);
 
         // 2. Центральный блок — пейсер
@@ -493,6 +500,18 @@ public class MainActivity_client extends AppCompatActivity {
             final Double ia = parseOptionalDouble(json, "stressIndex", "ia");
             final Double psti = parseOptionalDouble(json, "pstiScore", "psti");
 
+            String rmssdCandidate = null;
+            if (json.has("rmssd") && !json.isNull("rmssd")) {
+                String rawRmssd = json.optString("rmssd", "").trim();
+                if (!rawRmssd.isEmpty()) {
+                    rmssdCandidate = rawRmssd;
+                }
+            }
+            final String rmssd = rmssdCandidate;
+            final Double ctp = parseOptionalDouble(json, "ctp", null);
+            final Double ctd = parseOptionalDouble(json, "ctd", null);
+            final Double rtRt = parseOptionalDouble(json, "rtRt", null);
+
             final long nowElapsedMs = SystemClock.elapsedRealtime();
 
             mainHandler.post(() -> applyTelemetryUpdate(
@@ -511,7 +530,11 @@ public class MainActivity_client extends AppCompatActivity {
                     lfHf,
                     tp,
                     ia,
-                    psti
+                    psti,
+                    rmssd,
+                    ctp,
+                    ctd,
+                    rtRt
             ));
         } catch (Exception ignored) {
             // Невалидный JSON игнорируется
@@ -550,7 +573,11 @@ public class MainActivity_client extends AppCompatActivity {
             Double lfHf,
             Double tp,
             Double ia,
-            Double psti
+            Double psti,
+            String rmssd,
+            Double ctp,
+            Double ctd,
+            Double rtRt
     ) {
         if (!broadcastActive) {
             boolean wasActive = telemetryState.sessionActive || telemetryState.broadcastActive;
@@ -577,8 +604,34 @@ public class MainActivity_client extends AppCompatActivity {
         if (ia != null) telemetryState.ia = ia;
         if (psti != null) telemetryState.psti = psti;
 
+        boolean isPstiActive = "Тест PSTI".equals(phaseMode);
+        if (rmssd != null) {
+            telemetryState.rmssd = rmssd;
+        }
+        if (isPstiActive) {
+            telemetryState.ctp = null;
+            telemetryState.ctd = null;
+            telemetryState.rtRt = null;
+        } else {
+            if (ctp != null) telemetryState.ctp = ctp;
+            if (ctd != null) telemetryState.ctd = ctd;
+            if (rtRt != null) telemetryState.rtRt = rtRt;
+        }
+
         if (wasStandby) {
             appendLog("[SYNC] Поток трансляции активен.");
+        }
+
+        if (lastLoggedBreathRatio == null) {
+            lastLoggedBreathRatio = ratio;
+        } else if (!lastLoggedBreathRatio.equals(ratio)) {
+            lastLoggedBreathRatio = ratio;
+            appendLog(String.format(
+                    Locale.US,
+                    "[РЕЖИМ ДЫХАНИЯ] Выбрано соотношение фаз: %s (период %.0f с)",
+                    ratio,
+                    periodSec
+            ));
         }
 
         if (breatheView != null) {
@@ -669,6 +722,7 @@ public class MainActivity_client extends AppCompatActivity {
         telemetryState.modulationActive = false;
         telemetryState.phase = 0f;
         telemetryState.phaseMode = "Ожидание";
+        lastLoggedBreathRatio = null;
 
         if (!preserveMetrics) {
             telemetryState.modeName = "";
@@ -679,6 +733,10 @@ public class MainActivity_client extends AppCompatActivity {
             telemetryState.tp = null;
             telemetryState.ia = null;
             telemetryState.psti = null;
+            telemetryState.rmssd = null;
+            telemetryState.ctp = null;
+            telemetryState.ctd = null;
+            telemetryState.rtRt = null;
         }
 
         resetErrorAndDriftMetrics();
@@ -695,7 +753,7 @@ public class MainActivity_client extends AppCompatActivity {
     }
 
     private void refreshStatusLines() {
-        if (tvStatusLine1 == null || tvStatusLine2 == null || tvStatusLine3 == null) {
+        if (tvStatusLine1 == null || tvStatusLine2 == null || tvStatusLine3 == null || tvStatusLine4 == null) {
             return;
         }
 
@@ -714,22 +772,52 @@ public class MainActivity_client extends AppCompatActivity {
 
         tvStatusLine2.setText(String.format(
                 Locale.US,
-                "Phm: %s | LF/HF: %s | TP: %s | IA: %s | PSTI: %s",
-                formatMetric(telemetryState.phim, "%.2f", ""),
+                "RMSSD: %s | LF/HF: %s | TP: %s | IA: %s | PSTI: %s",
+                formatRmssdDisplay(telemetryState.rmssd),
                 formatMetric(telemetryState.lfHf, "%.2f", ""),
                 formatMetric(telemetryState.tp, "%.0f", " ms²"),
                 formatMetric(telemetryState.ia, "%.0f", "%"),
                 formatMetric(telemetryState.psti, "%.1f", "%")
         ));
 
-        float phaseToShow = telemetryState.modulationActive ? wrapPhase01(telemetryState.phase) : 0f;
         tvStatusLine3.setText(String.format(
+                Locale.US,
+                "Phm: %s | CTp/CTd: %s | RtRt: %s",
+                formatMetric(telemetryState.phim, "%.2f", ""),
+                formatCtPairDisplay(telemetryState.ctp, telemetryState.ctd),
+                formatMetric(telemetryState.rtRt, "%.2f", "")
+        ));
+
+        float phaseToShow = telemetryState.modulationActive ? wrapPhase01(telemetryState.phase) : 0f;
+        tvStatusLine4.setText(String.format(
                 Locale.US,
                 "phase: %.2f | err: %s | drift: %s",
                 phaseToShow,
                 currentErrorFormatted,
                 currentDriftFormatted
         ));
+    }
+
+    private static String formatRmssdDisplay(String rawRmssd) {
+        if (rawRmssd == null) {
+            return "--";
+        }
+        String trimmed = rawRmssd.trim();
+        if (trimmed.isEmpty() || "--".equals(trimmed)) {
+            return "--";
+        }
+        return trimmed;
+    }
+
+    private static String formatCtPairDisplay(Double ctp, Double ctd) {
+        boolean hasCtp = ctp != null && !Double.isNaN(ctp) && !Double.isInfinite(ctp);
+        boolean hasCtd = ctd != null && !Double.isNaN(ctd) && !Double.isInfinite(ctd);
+        if (!hasCtp && !hasCtd) {
+            return "--/--";
+        }
+        String ctpStr = hasCtp ? String.format(Locale.US, "%+.3f", ctp) : "--";
+        String ctdStr = hasCtd ? String.format(Locale.US, "%+.3f", ctd) : "--";
+        return ctpStr + "/" + ctdStr;
     }
 
     private static String formatMetric(Double val, String pattern, String suffix) {
@@ -808,5 +896,9 @@ public class MainActivity_client extends AppCompatActivity {
         public Double tp = null;
         public Double ia = null;
         public Double psti = null;
+        public String rmssd = null;
+        public Double ctp = null;
+        public Double ctd = null;
+        public Double rtRt = null;
     }
 }
