@@ -9,6 +9,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -34,6 +35,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity_client extends AppCompatActivity {
@@ -120,9 +122,23 @@ public class MainActivity_client extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildUiLayout();
+        // Постоянно удерживаем экран активным, пока открыта активность (без привязки к сессии)
+        setKeepScreenOnSafe(true);
         resetErrorAndDriftMetrics();
         refreshStatusLines();
         appendLog("[SYNC] Ожидание трансляции мастера на порту " + UDP_LISTEN_PORT);
+    }
+
+    private void setKeepScreenOnSafe(boolean keepOn) {
+        try {
+            if (keepOn) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Exception ignored) {
+            // Защита при состояниях окна, когда изменение флагов недоступно
+        }
     }
 
     private void buildUiLayout() {
@@ -234,6 +250,8 @@ public class MainActivity_client extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Повторно закрепляем удержание экрана после ручного отключения/включения дисплея
+        setKeepScreenOnSafe(true);
         screenActive.set(true);
         if (breatheView != null) {
             breatheView.setBreathRatio(telemetryState.breathRatio);
@@ -262,7 +280,6 @@ public class MainActivity_client extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
         screenActive.set(false);
         mainHandler.removeCallbacksAndMessages(null);
         stopUdpReceiver();
@@ -270,6 +287,8 @@ public class MainActivity_client extends AppCompatActivity {
         if (breatheView != null) {
             breatheView.stopMonitoring();
         }
+        setKeepScreenOnSafe(false);
+        super.onDestroy();
     }
 
     /**
@@ -277,35 +296,39 @@ public class MainActivity_client extends AppCompatActivity {
      * и 255.255.255.255, чтобы мастер динамически добавил IP клиента без перекомпиляции.
      */
     private void sendDiscoveryHelloAsync() {
-        if (discoveryExecutor.isShutdown()) {
+        if (discoveryExecutor.isShutdown() || discoveryExecutor.isTerminated()) {
             return;
         }
-        discoveryExecutor.execute(() -> {
-            try {
-                byte[] payload = "{\"type\":\"client_hello\"}".getBytes(StandardCharsets.UTF_8);
-                Set<InetAddress> targets = collectClientDiscoveryTargets();
-                if (targets.isEmpty()) {
-                    return;
-                }
-                try (DatagramSocket socket = new DatagramSocket()) {
-                    socket.setBroadcast(true);
-                    for (InetAddress target : targets) {
-                        try {
-                            DatagramPacket packet = new DatagramPacket(
-                                    payload,
-                                    payload.length,
-                                    target,
-                                    UDP_DISCOVERY_PORT
-                            );
-                            socket.send(packet);
-                        } catch (Exception ignored) {
-                            // Отдельный неактивный интерфейс не должен прерывать отправку по остальным адресам
+        try {
+            discoveryExecutor.execute(() -> {
+                try {
+                    byte[] payload = "{\"type\":\"client_hello\"}".getBytes(StandardCharsets.UTF_8);
+                    Set<InetAddress> targets = collectClientDiscoveryTargets();
+                    if (targets.isEmpty()) {
+                        return;
+                    }
+                    try (DatagramSocket socket = new DatagramSocket()) {
+                        socket.setBroadcast(true);
+                        for (InetAddress target : targets) {
+                            try {
+                                DatagramPacket packet = new DatagramPacket(
+                                        payload,
+                                        payload.length,
+                                        target,
+                                        UDP_DISCOVERY_PORT
+                                );
+                                socket.send(packet);
+                            } catch (Exception ignored) {
+                                // Отдельный неактивный интерфейс не должен прерывать отправку по остальным адресам
+                            }
                         }
                     }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
-            }
-        });
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Исполнитель остановлен при завершении активности — защищаем от падения
+        }
     }
 
     private static Set<InetAddress> collectClientDiscoveryTargets() {
